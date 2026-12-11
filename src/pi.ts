@@ -1,7 +1,19 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { basename } from "node:path";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { readPiSnapshot } from "./pi-log.ts";
-import { missing, resolveProject, stateDirectory } from "./projects.ts";
+import {
+  ensureRegisteredScope,
+  listProjects,
+  missing,
+  registerProject,
+  resolveProject,
+  stateDirectory,
+  suggestedProjectRoot,
+} from "./projects.ts";
 import { ingestSession, querySessions } from "./sessions.ts";
 
 const id = Type.String({ minLength: 1, maxLength: 160 });
@@ -22,7 +34,41 @@ const Parameters = Type.Object(
   { additionalProperties: false },
 );
 
+async function configureProject(ctx: ExtensionContext): Promise<void> {
+  if (ctx.mode !== "tui" || !ctx.hasUI || !ctx.sessionManager.getSessionFile())
+    return;
+  try {
+    const state = stateDirectory();
+    const cwd = ctx.sessionManager.getCwd();
+    if (ensureRegisteredScope(cwd, state)) return;
+    const root = suggestedProjectRoot(cwd);
+    const create = "새 프로젝트 만들기";
+    const skip = "건너뛰기 (검색·인덱싱 안 함)";
+    const projects = new Map(
+      listProjects(state).map(({ id, name }) => [`${name} (${id})`, id]),
+    );
+    const answer = await ctx.ui.select(
+      `어느 프로젝트에 연결할까요? ${JSON.stringify(root)}`,
+      [skip, create, ...projects.keys()],
+    );
+    if (!answer || answer === skip) return;
+    const isNew = answer === create;
+    const nameOrId = isNew
+      ? await ctx.ui.input("새 프로젝트 이름", basename(root))
+      : projects.get(answer);
+    if (!nameOrId?.trim()) return;
+    const project = registerProject(state, nameOrId, root, !isNew);
+    ctx.ui.notify(`${project.name} 프로젝트에 연결했습니다.`, "info");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    ctx.ui.notify(`프로젝트 연결 실패: ${message}`, "warning");
+  }
+}
+
 export default function sessionMemory(pi: ExtensionAPI) {
+  pi.on("session_start", (event, ctx) => {
+    if (event.reason === "startup") return configureProject(ctx);
+  });
   pi.on("context", (event) => {
     // Reopened sessions can still contain the old extension's injected snapshots.
     // Filter only those messages, without mutating the source log or contacting a backend.

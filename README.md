@@ -47,4 +47,4 @@ Pi 어댑터는 등록된 프로젝트의 저장된 세션을 턴 종료 시 인
 
 ## 기존 설치에서 넘어오기
 
-`session-search project import-legacy /path/to/scope-catalog.json`으로 먼저 매핑을 확인합니다. 기존에 같은 Project에 속한 Scope들은 이제 함께 검색됩니다. 매핑을 확인한 뒤에만 `--apply`를 붙이세요. 누락·불일치 마커는 자동으로 등록하지 않습니다. 이후 검색할 Pi 원본 로그만 가져옵니다. 예전 설정·서버·기억 데이터는 읽거나 삭제하지 않습니다(카탈로그와 마커는 이 명시적 명령에서만 읽습니다). 자동 주입이나 외부 메모리 폴백은 없습니다.
+`session-search project import-legacy /path/to/scope-catalog.json`으로 먼저 매핑을 확인합니다. 기존에 같은 Project에 속한 Scope들은 이제 함께 검색됩니다. 매핑을 확인한 뒤에만 `--apply`를 붙이세요. `.session-search.json`과 로컬 프로젝트 연결을 검증한 뒤 해당 `.pi-memory-scope.json`만 제거합니다. 누락·불일치 마커는 등록하거나 제거하지 않습니다. 이후 검색할 Pi 원본 로그만 따로 가져옵니다. 예전 카탈로그·서버·기억 데이터는 변경하지 않습니다. 자동 주입이나 외부 메모리 폴백은 없습니다.

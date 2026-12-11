@@ -4,8 +4,10 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +16,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { projectPiSession, readPiSnapshot } from "../src/pi-log.ts";
 import {
+  SCOPE_MARKER,
+  ensureRegisteredScope,
   importLegacy,
+  listProjects,
   registerProject,
   resolveProject,
 } from "../src/projects.ts";
@@ -114,6 +119,38 @@ test("projects bind explicit roots, not nested repositories or matching origin p
   assert.equal(resolveProject(b, state), null);
   registerProject(state, p.id, b, true);
   assert.equal(resolveProject(b, state), p.id);
+});
+
+test("scope markers are not authorization and never overwrite a conflicting file", (t) => {
+  const { a, b, state } = fixture(t);
+  const project = registerProject(state, "trusted", a, false);
+  const original = readFileSync(join(a, SCOPE_MARKER), "utf8");
+  const copied = join(b, SCOPE_MARKER);
+  writeFileSync(copied, original);
+  assert.equal(resolveProject(b, state), null);
+  assert.equal(ensureRegisteredScope(b, state), false);
+  assert.throws(
+    () => registerProject(state, "another", b, false),
+    /does not match/,
+  );
+  assert.deepEqual(
+    listProjects(state).map(({ id }) => id),
+    [project.id],
+  );
+  assert.equal(readFileSync(copied, "utf8"), original);
+  const oldRootMarker = join(a, SCOPE_MARKER);
+  unlinkSync(oldRootMarker);
+  assert.equal(resolveProject(a, state), project.id);
+  assert.equal(ensureRegisteredScope(a, state), true);
+  assert.equal(
+    JSON.parse(readFileSync(oldRootMarker, "utf8")).projectId,
+    project.id,
+  );
+  writeFileSync(
+    oldRootMarker,
+    JSON.stringify({ ...JSON.parse(original), projectId: "project_wrong" }),
+  );
+  assert.throws(() => resolveProject(a, state), /does not match/);
 });
 
 test("Pi projection stores public text only and preserves correct ancestry", async (t) => {
@@ -221,16 +258,24 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   assert.equal(find("수정").length, 0);
 });
 
-test("legacy preview preserves IDs/aliases, skips stale markers and writes no legacy files", (t) => {
+test("legacy apply removes only verified markers after preserving IDs and aliases", (t) => {
   const { a, b, root, state } = fixture(t);
   const path = join(root, "legacy.json");
   const good = join(a, ".pi-memory-scope.json");
+  const stale = join(b, ".pi-memory-scope.json");
+  const unrelated = join(b, "unrelated.json");
   const marker = JSON.stringify({
     version: 2,
     projectId: "project_keep",
     scopeId: "scope_a",
   });
   writeFileSync(good, marker);
+  writeFileSync(stale, marker);
+  const unrelatedData = JSON.stringify({
+    ...JSON.parse(marker),
+    scopeId: "scope_c",
+  });
+  writeFileSync(unrelated, unrelatedData);
   const original = JSON.stringify({
     projects: {
       project_keep: {
@@ -248,7 +293,12 @@ test("legacy preview preserves IDs/aliases, skips stale markers and writes no le
       scope_b: {
         scopeId: "scope_b",
         projectId: "project_keep",
-        markerPath: join(b, ".pi-memory-scope.json"),
+        markerPath: stale,
+      },
+      scope_c: {
+        scopeId: "scope_c",
+        projectId: "project_keep",
+        markerPath: unrelated,
       },
     },
   });
@@ -257,13 +307,67 @@ test("legacy preview preserves IDs/aliases, skips stale markers and writes no le
   assert.deepEqual(result.projects, [
     { id: "project_keep", name: "Keep", aliases: ["previous"] },
   ]);
-  assert.equal(result.skipped.length, 1);
+  assert.equal(result.skipped.length, 2);
+  assert.deepEqual(result.removed, []);
+  assert.equal(readFileSync(good, "utf8"), marker);
   assert.equal(resolveProject(a, state), null);
-  importLegacy(state, path, true);
+  const migrated = join(a, ".session-search.json");
+  assert.throws(() => readFileSync(migrated), { code: "ENOENT" });
+  const canonicalSource = realpathSync(good);
+  assert.deepEqual(importLegacy(state, path, true).removed, [canonicalSource]);
+  assert.deepEqual(JSON.parse(readFileSync(migrated, "utf8")), {
+    version: 1,
+    projectId: "project_keep",
+    scopeId: "scope_a",
+  });
+  assert.throws(() => readFileSync(join(b, SCOPE_MARKER)), { code: "ENOENT" });
   assert.equal(resolveProject(a, state), "project_keep");
   assert.equal(resolveProject(b, state), null);
   assert.equal(readFileSync(path, "utf8"), original);
-  assert.equal(readFileSync(good, "utf8"), marker);
+  assert.throws(() => readFileSync(good), { code: "ENOENT" });
+  assert.equal(readFileSync(stale, "utf8"), marker);
+  assert.equal(readFileSync(unrelated, "utf8"), unrelatedData);
+  assert.deepEqual(importLegacy(state, path, true).removed, []);
+  assert.equal(resolveProject(a, state), "project_keep");
+});
+
+test("a conflicting marker rolls back the whole legacy apply", (t) => {
+  const { a, b, root, state } = fixture(t);
+  const id = "project_legacy";
+  const scopes = Object.fromEntries(
+    [a, b].map((folder, i) => {
+      const scopeId = `scope_${i}`;
+      const markerPath = join(folder, ".pi-memory-scope.json");
+      const scope = { projectId: id, scopeId };
+      writeFileSync(markerPath, JSON.stringify({ version: 2, ...scope }));
+      return [scopeId, { ...scope, markerPath }];
+    }),
+  );
+  const catalog = join(root, "legacy.json");
+  writeFileSync(
+    catalog,
+    JSON.stringify({
+      projects: { [id]: { projectId: id, name: "legacy", aliases: [] } },
+      scopes,
+    }),
+  );
+  const conflict = JSON.stringify({
+    version: 1,
+    projectId: id,
+    scopeId: "scope_other",
+  });
+  writeFileSync(join(b, SCOPE_MARKER), conflict);
+  assert.throws(() => importLegacy(state, catalog, true), /does not match/);
+  assert.deepEqual(listProjects(state), []);
+  assert.throws(() => readFileSync(join(a, SCOPE_MARKER)), { code: "ENOENT" });
+  assert.equal(readFileSync(join(b, SCOPE_MARKER), "utf8"), conflict);
+  for (const [scopeId, { markerPath }] of Object.entries(scopes)) {
+    assert.deepEqual(JSON.parse(readFileSync(markerPath, "utf8")), {
+      version: 2,
+      projectId: id,
+      scopeId,
+    });
+  }
 });
 
 test("CLI imports Pi and a non-Pi envelope from different roots of one project", (t) => {

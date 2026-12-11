@@ -16,7 +16,8 @@ session-search query                      # query JSON on stdin, bound to cwd
 session-search project list
 session-search project add NAME [PATH]
 session-search project link PROJECT_ID [PATH]
-session-search project import-legacy CATALOG.json [--apply]`;
+session-search project import-legacy CATALOG.json [--apply]
+  Preview by default; --apply writes .session-search.json and removes verified .pi-memory-scope.json files.`;
 
 async function readInput(): Promise<unknown> {
   const buffers: Buffer[] = [];
