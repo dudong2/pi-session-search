@@ -112,11 +112,21 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
   await start(SessionManager.inMemory(cwd), unexpected);
   await start(SessionManager.create(cwd, logs), unexpected, "rpc");
   assert.equal(prompts, 0);
+  const marker = join(cwd, SCOPE_MARKER);
+  await start(SessionManager.create(nested, logs), () => undefined);
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
   await start(SessionManager.create(nested, logs), (choices) =>
     choices.find((c) => c.startsWith("건너뛰기")),
   );
+  assert.deepEqual(JSON.parse(await readFile(marker, "utf8")), {
+    disabled: true,
+  });
   assert.deepEqual(listProjects(state), []);
-  await assert.rejects(readFile(join(cwd, SCOPE_MARKER)), { code: "ENOENT" });
+  assert.equal(resolveScope(nested, state), null);
+  await start(SessionManager.create(cwd, logs), unexpected);
+  await start(SessionManager.create(nested, logs), unexpected);
+  assert.equal(prompts, 0);
+  await rm(marker);
   await start(SessionManager.create(nested, logs), (choices) =>
     choices.find((c) => c.startsWith("새 프로젝트")),
   );

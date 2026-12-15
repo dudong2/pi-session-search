@@ -135,6 +135,8 @@ async function run(args: string[]) {
       const root = suggestedProjectRoot(resolve(value ?? "."));
       const marker = readScopeMarker(root);
       if (!marker) throw new Error("no .session-search.json to restore");
+      if ("disabled" in marker)
+        throw new Error("disabled marker has no project to restore");
       return registerScope(state, marker, root);
     }
     if (

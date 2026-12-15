@@ -24,6 +24,7 @@ import {
   listProjects,
   openDatabase,
   registerScope,
+  rememberScopeSkip,
   resolveScope,
   scopeIndexDirectory,
 } from "../src/projects.ts";
@@ -156,6 +157,42 @@ test("scope markers are not authorization and never overwrite a conflicting file
     JSON.stringify({ ...JSON.parse(original), project: "wrong" }),
   );
   assert.throws(() => resolveScope(a, state), /does not match/);
+});
+
+test("disabled markers block inherited and existing scope bindings without overwriting a marker", (t) => {
+  const { a, state } = fixture(t);
+  const binding = registerScope(state, { project: "trusted", scope: "a" }, a);
+  const original = readFileSync(join(a, SCOPE_MARKER), "utf8");
+  assert.throws(() => rememberScopeSkip(binding.root), /not overwritten/);
+  assert.equal(readFileSync(join(a, SCOPE_MARKER), "utf8"), original);
+
+  const child = join(binding.root, "child");
+  mkdirSync(child);
+  assert.deepEqual(resolveScope(child, state), binding);
+  rememberScopeSkip(child);
+  rememberScopeSkip(child);
+  assert.equal(resolveScope(child, state), null);
+  assert.deepEqual(ingestSession(state, snapshot(child, "not indexed")), {
+    status: "unregistered",
+  });
+  assert.throws(
+    () => registerScope(state, { project: "trusted", scope: "child" }, child),
+    /disabled here/,
+  );
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(child, SCOPE_MARKER), "utf8")),
+    { disabled: true },
+  );
+
+  copyFileSync(join(child, SCOPE_MARKER), join(a, SCOPE_MARKER));
+  assert.equal(resolveScope(a, state), null);
+  assert.equal(ensureRegisteredScope(a, state), false);
+  assert.deepEqual(querySessions(state, a, { mode: "search", text: "test" }), {
+    status: "unregistered",
+  });
+  assert.deepEqual(JSON.parse(readFileSync(join(a, SCOPE_MARKER), "utf8")), {
+    disabled: true,
+  });
 });
 
 test("Pi projection stores public text only and preserves correct ancestry", async (t) => {

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import omp from "../omp.ts";
-import { registerScope } from "../src/projects.ts";
+import { SCOPE_MARKER, registerScope } from "../src/projects.ts";
 import { ingestSession, querySessions } from "../src/sessions.ts";
 import {
   readTranscriptHeader,
@@ -170,8 +170,8 @@ test("OMP CLI indexes primary logs only and shares the scope index with Pi", (t)
   );
 });
 
-test("OMP hook indexes a settled main turn synchronously, not continuation, subagent or ephemeral runs", (t) => {
-  const { cwd, logs, state } = fixture(t);
+test("OMP hook remembers startup skips and only indexes settled persistent main turns", async (t) => {
+  const { cwd, logs, state, dir } = fixture(t);
   const originalState = process.env.SESSION_SEARCH_STATE_DIR;
   process.env.SESSION_SEARCH_STATE_DIR = state;
   t.after(() => {
@@ -223,6 +223,42 @@ test("OMP hook indexes a settled main turn synchronously, not continuation, suba
       getEntries: () => entries,
     },
   });
+  const start = handlers.get("session_start") as
+    | ((event: unknown, ctx: unknown) => Promise<void>)
+    | undefined;
+  assert.ok(start);
+  const detached = join(dir, "detached");
+  mkdirSync(detached);
+  let prompts = 0;
+  const detachedContext = {
+    ...ctx("main", file),
+    mode: "tui",
+    hasUI: true,
+    ui: {
+      async select(_title: string, options: string[]) {
+        prompts++;
+        return options.find((option) => option.startsWith("건너뛰기"));
+      },
+      notify: assert.fail,
+    },
+    sessionManager: {
+      ...ctx("main", file).sessionManager,
+      getCwd: () => detached,
+    },
+  };
+  await start({}, detachedContext);
+  await start({}, detachedContext);
+  assert.equal(prompts, 1);
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(detached, SCOPE_MARKER), "utf8")),
+    { disabled: true },
+  );
+  end({}, detachedContext);
+  assert.deepEqual(
+    querySessions(state, detached, { mode: "search", text: "설계" }),
+    { status: "unregistered" },
+  );
+
   end({}, ctx("sub", file));
   end({ willContinue: true }, ctx("main", file));
   end({}, ctx("main"));

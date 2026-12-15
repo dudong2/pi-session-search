@@ -7,6 +7,7 @@ import {
   listProjects,
   readScopeMarker,
   registerScope,
+  rememberScopeSkip,
   resolveScope,
   sameScope,
   stateDirectory,
@@ -38,6 +39,7 @@ export async function configureProject(ctx: SearchContext): Promise<void> {
     if (ensureRegisteredScope(cwd, state)) return;
     const root = suggestedProjectRoot(cwd);
     const existing = readScopeMarker(root);
+    if (existing && "disabled" in existing) return;
     if (existing) {
       if (
         !(await ctx.ui.confirm(
@@ -54,13 +56,17 @@ export async function configureProject(ctx: SearchContext): Promise<void> {
       return;
     }
     const create = "새 프로젝트 만들기";
-    const skip = "건너뛰기 (검색·인덱싱 안 함)";
+    const skip = "건너뛰기 (검색·인덱싱 안 함, 다시 묻지 않음)";
     const projects = listProjects(state).map(({ project }) => project);
     const answer = await ctx.ui.select(
       `어느 프로젝트에 연결할까요? ${JSON.stringify(root)}`,
       [skip, create, ...projects],
     );
-    if (!answer || answer === skip) return;
+    if (!answer) return;
+    if (answer === skip) {
+      rememberScopeSkip(root);
+      return;
+    }
     const suggestion = suggestedKey(basename(root));
     const project =
       answer === create

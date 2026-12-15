@@ -22,6 +22,7 @@ import { object } from "./session-contract.ts";
 export const SCOPE_MARKER = ".session-search.json";
 export type Scope = { project: string; scope: string };
 export type ScopeBinding = Scope & { root: string };
+type ScopeMarker = Scope | { disabled: true };
 type CreatedMarker = { path: string; dev: bigint; ino: bigint };
 
 export function missing(e: unknown): boolean {
@@ -211,22 +212,31 @@ export function readMarker(path: string, maxBytes: number) {
   }
 }
 
-export function readScopeMarker(root: string): Scope | null {
+export function readScopeMarker(root: string): ScopeMarker | null {
   const found = readMarker(join(root, SCOPE_MARKER), 4096);
   if (!found) return null;
-  if (
-    found.marker.projectId !== undefined &&
-    found.marker.project === undefined
-  )
+  const { marker } = found;
+  if (Object.hasOwn(marker, "disabled")) {
+    if (marker.disabled === true && Object.keys(marker).length === 1)
+      return { disabled: true };
+    throw new Error(`invalid disabled ${SCOPE_MARKER}`);
+  }
+  if (marker.projectId !== undefined && marker.project === undefined)
     throw new Error(
       `old ${SCOPE_MARKER}; back it up and move it aside before registering the new keys`,
     );
-  return parseScope(found.marker);
+  return parseScope(marker);
 }
 
-function matchingMarker(binding: ScopeBinding): boolean {
-  const found = readScopeMarker(binding.root);
+function matchingMarker(
+  binding: ScopeBinding,
+  found = readScopeMarker(binding.root),
+): boolean {
   if (!found) return false;
+  if ("disabled" in found)
+    throw new Error(
+      `session search is disabled here; remove ${SCOPE_MARKER} before registering`,
+    );
   if (!sameScope(found, binding))
     throw new Error(
       `${SCOPE_MARKER} does not match the local project or scope binding`,
@@ -234,26 +244,47 @@ function matchingMarker(binding: ScopeBinding): boolean {
   return true;
 }
 
-function ensureMarker(binding: ScopeBinding, created: CreatedMarker[]): void {
-  if (matchingMarker(binding)) return;
-  const { root, project, scope } = binding;
+function createMarker(root: string, marker: ScopeMarker): CreatedMarker {
   const path = join(root, SCOPE_MARKER);
   const tempDir = mkdtempSync(join(root, ".session-search-marker-"));
   const temp = join(tempDir, SCOPE_MARKER);
   try {
-    writeFileSync(temp, `${JSON.stringify({ project, scope }, null, 2)}\n`, {
+    writeFileSync(temp, `${JSON.stringify(marker, null, 2)}\n`, {
       mode: 0o600,
     });
     const { dev, ino } = lstatSync(temp, { bigint: true });
-    try {
-      linkSync(temp, path);
-    } catch (e) {
-      if (matchingMarker(binding)) return;
-      throw e;
-    }
-    created.push({ path, dev, ino });
+    linkSync(temp, path);
+    return { path, dev, ino };
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+function ensureMarker(binding: ScopeBinding, created: CreatedMarker[]): void {
+  if (matchingMarker(binding)) return;
+  const { root, project, scope } = binding;
+  try {
+    created.push(createMarker(root, { project, scope }));
+  } catch (e) {
+    if (
+      !(e instanceof Error && "code" in e && e.code === "EEXIST") ||
+      !matchingMarker(binding)
+    )
+      throw e;
+  }
+}
+
+export function rememberScopeSkip(root: string): void {
+  if (directory(root) !== root) throw new Error("scope root changed");
+  if (parse(root).root === root)
+    throw new Error("cannot mark a filesystem root");
+  try {
+    createMarker(root, { disabled: true });
+  } catch (e) {
+    if (!(e instanceof Error && "code" in e && e.code === "EEXIST")) throw e;
+    const existing = readScopeMarker(root);
+    if (!existing || !("disabled" in existing))
+      throw new Error(`${SCOPE_MARKER} already exists; it was not overwritten`);
   }
 }
 
@@ -310,12 +341,15 @@ function resolveBinding(cwd: string, state: string): ScopeBinding | null {
 
 export function resolveScope(cwd: string, state: string): ScopeBinding | null {
   const binding = resolveBinding(cwd, state);
-  if (binding) matchingMarker(binding);
+  if (!binding) return null;
+  const marker = readScopeMarker(binding.root);
+  if (marker && "disabled" in marker) return null;
+  matchingMarker(binding, marker);
   return binding;
 }
 
 export function ensureRegisteredScope(cwd: string, state: string): boolean {
-  const binding = resolveBinding(cwd, state);
+  const binding = resolveScope(cwd, state);
   if (!binding) return false;
   withMarkers((created) => ensureMarker(binding, created));
   return true;

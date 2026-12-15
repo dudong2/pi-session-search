@@ -119,6 +119,7 @@ function applyPlan(state: string, plan: Plan, selected: Map<string, Source>) {
         committed?.root !== root ||
         !sameScope(committed, source.binding) ||
         !marker ||
+        "disabled" in marker ||
         !sameScope(marker, source.binding)
       ) {
         plan.skipped.push({ root, reason: "migration-verification-failed" });
