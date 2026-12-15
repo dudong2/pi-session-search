@@ -19,11 +19,13 @@ import {
   readTranscriptSnapshot,
 } from "./transcript-log.ts";
 
-const help = `session-search ingest [--pi SESSION.jsonl | --omp SESSION.jsonl] [--scope PROJECT/SCOPE]
-  Reads a v1 snapshot on stdin without --pi/--omp. --scope targets a previously registered scope.
-session-search ingest (--pi-dir | --omp-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
+const help = `session-search ingest [--pi SESSION.jsonl | --omp SESSION.jsonl | --codex ROLLOUT.jsonl] [--scope PROJECT/SCOPE]
+  Reads a v1 snapshot on stdin without a transcript flag. --scope targets a previously registered scope.
+session-search ingest (--pi-dir | --omp-dir | --codex-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
   Preview by default. --apply requires every selected session to be mapped and readable.
   OMP directory imports read main sessions, not nested subagents or tool journals.
+session-search codex-stop                  # Codex Stop hook JSON on stdin
+session-search mcp                         # Read-only session_query over stdio
 session-search query [--project KEY]...   # query JSON on stdin; add projects explicitly
 session-search project list
 session-search project add PROJECT SCOPE [PATH]
@@ -81,21 +83,20 @@ async function ingestDirectory(
   return report;
 }
 
+const transcriptHarnesses = ["pi", "omp", "codex"] as const;
+
 async function ingest(state: string, args: string[]) {
-  if (args[0] === "--pi-dir" || args[0] === "--omp-dir")
-    return ingestDirectory(
-      args[0] === "--pi-dir" ? "pi" : "omp",
-      state,
-      args.slice(1),
-    );
+  const bulk = transcriptHarnesses.find((h) => args[0] === `--${h}-dir`);
+  if (bulk) return ingestDirectory(bulk, state, args.slice(1));
   let file: { path: string; harness: TranscriptHarness } | undefined;
   let target: Scope | undefined;
   for (let i = 0; i < args.length; i += 2) {
     const value = args[i + 1];
     if (!value || value.startsWith("--")) return usage();
     const flag = args[i];
-    if ((flag === "--pi" || flag === "--omp") && file === undefined) {
-      file = { path: value, harness: flag === "--pi" ? "pi" : "omp" };
+    const harness = transcriptHarnesses.find((h) => flag === `--${h}`);
+    if (harness && file === undefined) {
+      file = { path: value, harness };
     } else if (flag === "--scope" && target === undefined) {
       const [project, scope, ...rest] = value.split("/");
       if (rest.length) return usage();
@@ -115,6 +116,15 @@ async function run(args: string[]) {
   const [command, action, value, extra, path] = args;
   const state = stateDirectory();
   if (command === "ingest") return ingest(state, args.slice(1));
+  if (command === "codex-stop" && args.length === 1) {
+    const { onCodexStop } = await import("./codex.ts");
+    return onCodexStop(state, await readInput());
+  }
+  if (command === "mcp" && args.length === 1) {
+    const { serveSessionSearch } = await import("./mcp.ts");
+    serveSessionSearch(state, process.cwd());
+    return;
+  }
   if (command === "query") {
     const projects: string[] = [];
     for (let i = 1; i < args.length; i += 2) {
@@ -159,7 +169,9 @@ if (args[0] === "--help" || !args.length) {
   process.stdout.write(`${help}\n`);
 } else {
   try {
-    process.stdout.write(`${JSON.stringify(await run(args))}\n`);
+    const result = await run(args);
+    if (result !== undefined)
+      process.stdout.write(`${JSON.stringify(result)}\n`);
   } catch (error) {
     const message =
       error instanceof SyntaxError

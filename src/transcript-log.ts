@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
+import { codexHeader, codexProjection } from "./codex-log.ts";
 import {
   MAX_SNAPSHOT_MESSAGES,
   MAX_SNAPSHOT_TEXT_BYTES,
@@ -15,8 +16,9 @@ const MAX_HEADER = 64 * 1024;
 const MAX_ENTRIES = 500_000;
 const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
-export type TranscriptHarness = "pi" | "omp";
+export type TranscriptHarness = "pi" | "omp" | "codex";
 export type TranscriptHeader = { sessionId: string; cwd: string };
+type PiStyleHarness = Exclude<TranscriptHarness, "codex">;
 
 function header(value: unknown): TranscriptHeader | null {
   const h = object(value);
@@ -43,7 +45,7 @@ function visibleText(content: unknown): string {
     .join("\n");
 }
 
-function projection(harness: TranscriptHarness, head: TranscriptHeader) {
+function projection(harness: PiStyleHarness, head: TranscriptHeader) {
   const visible = new Map<string, string | null>();
   const messages: unknown[] = [];
   let entryCount = 0;
@@ -98,7 +100,7 @@ function projection(harness: TranscriptHarness, head: TranscriptHeader) {
 }
 
 export function projectTranscript(
-  harness: TranscriptHarness,
+  harness: PiStyleHarness,
   value: unknown,
   entries: readonly unknown[],
 ): SessionSnapshot {
@@ -166,7 +168,12 @@ async function readHeader(
     value = object(JSON.parse(row.value));
     if (value.type !== "session") throw new Error("invalid OMP session header");
   }
-  return header(value);
+  if (harness === "codex") {
+    const head = codexHeader(value);
+    return head && { head, project: () => codexProjection(head) };
+  }
+  const head = header(value);
+  return head && { head, project: () => projection(harness, head) };
 }
 
 export async function readTranscriptHeader(
@@ -182,7 +189,10 @@ export async function readTranscriptHeader(
       Math.min(stat.size, (harness === "omp" ? 2 : 1) * (MAX_HEADER + 1)),
     );
     try {
-      return await readHeader(records, harness);
+      const result = await readHeader(records, harness);
+      if (!result) return null;
+      const { sessionId, cwd } = result.head;
+      return { sessionId, cwd };
     } finally {
       await records.return(undefined);
     }
@@ -203,10 +213,14 @@ export async function readTranscriptSnapshot(
       throw new Error("raw session log exceeds 512 MiB");
     // Raw tool results can make a log much larger than its searchable text.
     const records = lines(fd, Number(input.size));
-    const head = await readHeader(records, harness);
-    if (!head) throw new Error("unsupported session format");
-    const project = projection(harness, head);
-    for await (const line of records) project.add(JSON.parse(line));
+    const decoder = await readHeader(records, harness);
+    if (!decoder) throw new Error("unsupported session format");
+    const project = decoder.project();
+    let record = 0;
+    for await (const line of records) {
+      if (++record > MAX_ENTRIES) throw new Error("too many session entries");
+      project.add(JSON.parse(line), record);
+    }
     const after = await fd.stat({ bigint: true });
     if (
       input.size !== after.size ||
