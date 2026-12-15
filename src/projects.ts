@@ -1,6 +1,4 @@
-import { randomUUID } from "node:crypto";
 import {
-  type BigIntStats,
   closeSync,
   constants,
   fstatSync,
@@ -9,7 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
-  readFileSync,
+  readdirSync,
   readSync,
   realpathSync,
   rmSync,
@@ -19,21 +17,12 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { identifier, object } from "./session-contract.ts";
+import { object } from "./session-contract.ts";
 
-export type Project = { id: string; name: string; aliases: string[] };
-type Binding = { id: string; root: string; scopeId?: string };
 export const SCOPE_MARKER = ".session-search.json";
-const LEGACY_MARKER = ".pi-memory-scope.json";
-type ScopeMarker = { version: 1; projectId: string; scopeId: string };
+export type Scope = { project: string; scope: string };
+export type ScopeBinding = Scope & { root: string };
 type CreatedMarker = { path: string; dev: bigint; ino: bigint };
-type LegacySource = { stat: BigIntStats; rootIdentity: string };
-type LegacyPlan = {
-  projects: Project[];
-  bindings: Binding[];
-  skipped: { root: string; reason: string }[];
-  removed: string[];
-};
 
 export function missing(e: unknown): boolean {
   return e instanceof Error && "code" in e && e.code === "ENOENT";
@@ -108,19 +97,44 @@ export function transaction<T>(db: DatabaseSync, run: () => T): T {
   }
 }
 
-function catalog(state: string, writable: boolean): DatabaseSync | null {
-  const db = openDatabase(join(state, "projects.sqlite"), writable);
+export function key(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(value) ||
+    /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(value)
+  )
+    throw new Error(
+      "project and scope keys must be 1–64 lowercase letters, digits or internal hyphens",
+    );
+  return value;
+}
+
+export function suggestedKey(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 64)
+    .replace(/^-|-$/g, "");
+}
+
+export function parseScope(value: unknown): Scope {
+  const entry = object(value);
+  return { project: key(entry.project), scope: key(entry.scope) };
+}
+
+export function sameScope(a: Scope, b: Scope): boolean {
+  return a.project === b.project && a.scope === b.scope;
+}
+
+function scopeCatalog(state: string, writable: boolean) {
+  // The old project-only catalog and indexes remain untouched for recovery.
+  const db = openDatabase(join(state, "scopes.sqlite"), writable);
   if (db && writable) {
     try {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS projects (
-          project_id TEXT PRIMARY KEY, name TEXT NOT NULL, aliases TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS roots (
-          root TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(project_id),
-          local_identity TEXT NOT NULL
-        );
-      `);
+      db.exec(`CREATE TABLE IF NOT EXISTS roots (
+        root TEXT PRIMARY KEY, project TEXT NOT NULL, scope TEXT NOT NULL,
+        local_identity TEXT NOT NULL, UNIQUE(project, scope)
+      );`);
     } catch (e) {
       db.close();
       throw e;
@@ -129,7 +143,7 @@ function catalog(state: string, writable: boolean): DatabaseSync | null {
   return db;
 }
 
-function directory(path: string): string {
+export function directory(path: string): string {
   if (!isAbsolute(path)) throw new Error("project path must be absolute");
   const root = realpathSync(path);
   if (!lstatSync(root).isDirectory())
@@ -137,84 +151,33 @@ function directory(path: string): string {
   return root;
 }
 
-function directoryIdentity(path: string): string {
+export function directoryIdentity(path: string): string {
   const st = lstatSync(path, { bigint: true });
   if (!st.isDirectory()) throw new Error("project path is not a directory");
   return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
 }
 
-function projectId(value: unknown): string {
-  const id = identifier(value);
-  if (!/^project_[A-Za-z0-9-]+$/.test(id))
-    throw new Error("invalid project ID");
-  return id;
-}
-
-function projectName(value: unknown): string {
-  if (
-    typeof value !== "string" ||
-    value.length > 180 ||
-    !value.trim() ||
-    /\p{Cc}/u.test(value)
-  )
-    throw new Error("invalid project name");
-  return value.trim();
+function filePresent(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
 function gitBoundary(path: string): boolean {
-  try {
-    lstatSync(join(path, ".git"));
-    return true;
-  } catch (e) {
-    if (!missing(e)) throw e;
-    return false;
-  }
+  return filePresent(join(path, ".git"));
 }
 
 export function suggestedProjectRoot(cwd: string): string {
-  const fallback = directory(cwd);
-  for (let path = fallback; ; path = dirname(path)) {
-    if (gitBoundary(path)) return path;
-    if (dirname(path) === path) return fallback;
+  const start = directory(cwd);
+  for (let path = start; ; path = dirname(path)) {
+    if (gitBoundary(path) || filePresent(join(path, SCOPE_MARKER))) return path;
+    if (dirname(path) === path) return start;
   }
 }
 
-function resolveBinding(cwd: string, state: string): Binding | null {
-  let path: string;
-  try {
-    path = directory(cwd);
-  } catch (e) {
-    if (missing(e)) return null;
-    throw e;
-  }
-  const db = catalog(state, false);
-  if (!db) return null;
-  try {
-    const lookup = db.prepare(
-      "SELECT project_id, local_identity FROM roots WHERE root=?",
-    );
-    for (;;) {
-      const match = lookup.get(path);
-      if (match) {
-        // A new checkout at a previously registered path is not implicitly trusted.
-        if (match.local_identity !== directoryIdentity(path)) return null;
-        return { id: projectId(match.project_id), root: path };
-      }
-      // A nested unregistered repository (including linked worktrees) is a boundary.
-      if (gitBoundary(path)) return null;
-      const parent = dirname(path);
-      if (parent === path) return null;
-      path = parent;
-    }
-  } finally {
-    db.close();
-  }
-}
-
-function readMarker(path: string, maxBytes: number) {
-  const invalid = `invalid ${parse(path).base}`;
+export function readMarker(path: string, maxBytes: number) {
   let fd: number;
   try {
+    if (lstatSync(path).isSymbolicLink())
+      throw new Error("linked project marker");
     fd = openSync(
       path,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -225,62 +188,67 @@ function readMarker(path: string, maxBytes: number) {
   }
   try {
     const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.size > maxBytes) throw new Error(invalid);
-    const data = Buffer.alloc(maxBytes + 1);
+    if (!stat.isFile() || stat.size > maxBytes)
+      throw new Error("invalid project marker");
+    const bytes = Buffer.alloc(maxBytes + 1);
     let length = 0;
-    while (length < data.length) {
-      const read = readSync(fd, data, length, data.length - length, null);
+    while (length < bytes.length) {
+      const read = readSync(fd, bytes, length, bytes.length - length, null);
       if (!read) break;
       length += read;
     }
-    if (length > maxBytes) throw new Error(invalid);
+    if (length > maxBytes) throw new Error("invalid project marker");
     try {
-      const marker = object(JSON.parse(data.toString("utf8", 0, length)));
-      identifier(marker.scopeId);
-      return { marker, stat };
+      return {
+        marker: object(JSON.parse(bytes.toString("utf8", 0, length))),
+        stat,
+      };
     } catch {
-      throw new Error(invalid);
+      throw new Error(`invalid ${parse(path).base}`);
     }
   } finally {
     closeSync(fd);
   }
 }
 
-function hasMatchingMarker(binding: Binding): boolean {
-  const found = readMarker(join(binding.root, SCOPE_MARKER), 4096);
-  if (!found) return false;
-  const { marker } = found;
-  if (marker.version !== 1) throw new Error(`invalid ${SCOPE_MARKER}`);
+export function readScopeMarker(root: string): Scope | null {
+  const found = readMarker(join(root, SCOPE_MARKER), 4096);
+  if (!found) return null;
   if (
-    marker.projectId !== binding.id ||
-    (binding.scopeId !== undefined && marker.scopeId !== binding.scopeId)
+    found.marker.projectId !== undefined &&
+    found.marker.project === undefined
   )
+    throw new Error(
+      `old ${SCOPE_MARKER}; back it up and move it aside before registering the new keys`,
+    );
+  return parseScope(found.marker);
+}
+
+function matchingMarker(binding: ScopeBinding): boolean {
+  const found = readScopeMarker(binding.root);
+  if (!found) return false;
+  if (!sameScope(found, binding))
     throw new Error(
       `${SCOPE_MARKER} does not match the local project or scope binding`,
     );
   return true;
 }
 
-function ensureMarker(binding: Binding, created: CreatedMarker[]): void {
-  if (hasMatchingMarker(binding)) return;
-  const marker: ScopeMarker = {
-    version: 1,
-    projectId: binding.id,
-    scopeId: binding.scopeId ?? `scope_${randomUUID()}`,
-  };
-  const path = join(binding.root, SCOPE_MARKER);
-  const tempDir = mkdtempSync(join(binding.root, ".session-search-marker-"));
+function ensureMarker(binding: ScopeBinding, created: CreatedMarker[]): void {
+  if (matchingMarker(binding)) return;
+  const { root, project, scope } = binding;
+  const path = join(root, SCOPE_MARKER);
+  const tempDir = mkdtempSync(join(root, ".session-search-marker-"));
   const temp = join(tempDir, SCOPE_MARKER);
   try {
-    writeFileSync(temp, `${JSON.stringify(marker, null, 2)}\n`, {
+    writeFileSync(temp, `${JSON.stringify({ project, scope }, null, 2)}\n`, {
       mode: 0o600,
     });
     const { dev, ino } = lstatSync(temp, { bigint: true });
     try {
-      // Publish the whole file atomically without replacing any existing marker.
       linkSync(temp, path);
     } catch (e) {
-      if (hasMatchingMarker(binding)) return;
+      if (matchingMarker(binding)) return;
       throw e;
     }
     created.push({ path, dev, ino });
@@ -295,23 +263,55 @@ function withMarkers<T>(run: (created: CreatedMarker[]) => T): T {
     return run(created);
   } catch (error) {
     for (const { path, dev, ino } of created) {
-      try {
-        const current = lstatSync(path, { bigint: true });
-        if (current.dev === dev && current.ino === ino) unlinkSync(path);
-      } catch (e) {
-        if (!missing(e)) throw e;
-      }
+      const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (current?.dev === dev && current.ino === ino) unlinkSync(path);
     }
     throw error;
   }
 }
 
-export function resolveProject(cwd: string, state: string): string | null {
+export function* scopeRoots(cwd: string): Iterable<string> {
+  let path: string;
+  try {
+    path = directory(cwd);
+  } catch (e) {
+    if (missing(e)) return;
+    throw e;
+  }
+  for (;;) {
+    yield path;
+    // A nested repository or an unapproved nested scope must not inherit authorization.
+    if (gitBoundary(path) || filePresent(join(path, SCOPE_MARKER))) return;
+    const parent = dirname(path);
+    if (parent === path) return;
+    path = parent;
+  }
+}
+
+function resolveBinding(cwd: string, state: string): ScopeBinding | null {
+  const db = scopeCatalog(state, false);
+  if (!db) return null;
+  try {
+    const lookup = db.prepare(
+      "SELECT project, scope, local_identity FROM roots WHERE root=?",
+    );
+    for (const path of scopeRoots(cwd)) {
+      const match = lookup.get(path);
+      if (match) {
+        if (match.local_identity !== directoryIdentity(path)) return null;
+        return { ...parseScope(match), root: path };
+      }
+    }
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export function resolveScope(cwd: string, state: string): ScopeBinding | null {
   const binding = resolveBinding(cwd, state);
-  if (!binding) return null;
-  // Older catalog entries have no marker yet. A marker alone never authorizes a root.
-  hasMatchingMarker(binding);
-  return binding.id;
+  if (binding) matchingMarker(binding);
+  return binding;
 }
 
 export function ensureRegisteredScope(cwd: string, state: string): boolean {
@@ -321,235 +321,167 @@ export function ensureRegisteredScope(cwd: string, state: string): boolean {
   return true;
 }
 
-function bind(db: DatabaseSync, binding: Binding): void {
-  if (parse(binding.root).root === binding.root)
+function bind(db: DatabaseSync, binding: ScopeBinding): void {
+  const { root } = binding;
+  const { project, scope } = parseScope(binding);
+  if (directory(root) !== root) throw new Error("scope root changed");
+  if (parse(root).root === root)
     throw new Error("cannot register a filesystem root");
-  const old = db
-    .prepare("SELECT project_id FROM roots WHERE root=?")
-    .get(binding.root);
-  if (old && old.project_id !== binding.id)
-    throw new Error("root already belongs to a different project");
-  db.prepare(`
-    INSERT INTO roots(root, project_id, local_identity) VALUES (?, ?, ?)
-    ON CONFLICT(root) DO UPDATE SET local_identity=excluded.local_identity
-  `).run(binding.root, binding.id, directoryIdentity(binding.root));
-}
-
-export function registerProject(
-  state: string,
-  nameOrId: string,
-  path: string,
-  link: boolean,
-): Project {
-  const root = directory(path);
-  const db = catalog(state, true);
-  if (!db) throw new Error("catalog unavailable");
-  try {
-    return withMarkers((created) =>
-      transaction(db, () => {
-        let project: Project;
-        if (link) {
-          const id = projectId(nameOrId);
-          const row = db
-            .prepare("SELECT name, aliases FROM projects WHERE project_id=?")
-            .get(id);
-          if (!row) throw new Error("unknown project");
-          project = {
-            id,
-            name: projectName(row.name),
-            aliases: JSON.parse(String(row.aliases)),
-          };
-        } else {
-          const id = `project_${randomUUID()}`;
-          const name = projectName(nameOrId);
-          db.prepare("INSERT INTO projects VALUES (?, ?, '[]')").run(id, name);
-          project = { id, name, aliases: [] };
-        }
-        const binding = { id: project.id, root };
-        bind(db, binding);
-        ensureMarker(binding, created);
-        return project;
-      }),
-    );
-  } finally {
-    db.close();
-  }
-}
-
-export function listProjects(state: string) {
-  const db = catalog(state, false);
-  if (!db) return [];
-  try {
-    const roots = db.prepare(
-      "SELECT root FROM roots WHERE project_id=? ORDER BY root",
-    );
-    return db
-      .prepare(
-        "SELECT project_id, name, aliases FROM projects ORDER BY name, project_id",
-      )
-      .all()
-      .map((row) => ({
-        id: projectId(row.project_id),
-        name: projectName(row.name),
-        aliases: JSON.parse(String(row.aliases)),
-        roots: roots.all(row.project_id ?? null).map((r) => r.root),
-      }));
-  } finally {
-    db.close();
-  }
-}
-
-function planLegacy(path: string) {
-  const catalogPath = realpathSync(path);
-  const data = object(JSON.parse(readFileSync(catalogPath, "utf8")));
-  const projects = Object.entries(object(data.projects)).map(([id, value]) => {
-    const p = object(value);
-    if (p.projectId !== id || !Array.isArray(p.aliases))
-      throw new Error("invalid legacy project");
-    return {
-      id: projectId(id),
-      name: projectName(p.name),
-      aliases: p.aliases.map(projectName),
-    };
-  });
-  const ids = new Set(projects.map((p) => p.id));
-  const bindings = new Map<string, Binding>();
-  const sources = new Map<string, LegacySource>();
-  const conflicts = new Set<string>();
-  const skipped: LegacyPlan["skipped"] = [];
-  for (const [scopeId, value] of Object.entries(object(data.scopes))) {
-    const s = object(value);
-    const marker = typeof s.markerPath === "string" ? s.markerPath : "";
+  const existing = db
+    .prepare("SELECT project, scope FROM roots WHERE root=?")
+    .get(root);
+  if (existing && !sameScope(parseScope(existing), binding))
+    throw new Error("root already belongs to a different project or scope");
+  const owner = db
+    .prepare(
+      "SELECT root, local_identity FROM roots WHERE project=? AND scope=?",
+    )
+    .get(project, scope);
+  if (typeof owner?.root === "string" && owner.root !== root) {
+    const old = lstatSync(owner.root, { throwIfNoEntry: false });
     if (
-      s.scopeId !== scopeId ||
-      typeof s.projectId !== "string" ||
-      !ids.has(s.projectId) ||
-      !isAbsolute(marker) ||
-      parse(marker).base !== LEGACY_MARKER
-    ) {
-      skipped.push({ root: marker, reason: "invalid-binding" });
-      continue;
-    }
-    try {
-      const root = directory(dirname(marker));
-      const source = join(root, LEGACY_MARKER);
-      if (parse(root).root === root || source === catalogPath)
-        throw new Error("invalid legacy marker path");
-      const rootIdentity = directoryIdentity(root);
-      const found = readMarker(source, 16 * 1024);
-      if (
-        found?.marker.version !== 2 ||
-        found.marker.projectId !== s.projectId ||
-        found.marker.scopeId !== scopeId
-      )
-        throw new Error("binding mismatch");
-      const old = bindings.get(root);
-      if (old && (old.id !== s.projectId || old.scopeId !== scopeId))
-        conflicts.add(root);
-      bindings.set(root, { id: s.projectId, root, scopeId });
-      sources.set(root, { stat: found.stat, rootIdentity });
-    } catch {
-      skipped.push({ root: dirname(marker), reason: "unverified-marker" });
-    }
+      old?.isDirectory() &&
+      directoryIdentity(owner.root) === owner.local_identity
+    )
+      throw new Error("project/scope already belongs to another local root");
+    db.prepare("DELETE FROM roots WHERE root=?").run(owner.root);
   }
-  for (const root of conflicts) {
-    bindings.delete(root);
-    skipped.push({ root, reason: "conflicting-projects" });
-  }
-  const plan: LegacyPlan = {
-    projects,
-    bindings: [...bindings.values()],
-    skipped,
-    removed: [],
-  };
-  return { plan, sources };
-}
-
-function unchangedLegacySource(
-  root: string,
-  source: LegacySource | undefined,
-): boolean {
-  if (!source || directoryIdentity(root) !== source.rootIdentity) return false;
-  const before = source.stat;
-  const after = lstatSync(join(root, LEGACY_MARKER), {
-    bigint: true,
-    throwIfNoEntry: false,
-  });
-  return (
-    !!after &&
-    after.isFile() &&
-    before.dev === after.dev &&
-    before.ino === after.ino &&
-    before.size === after.size &&
-    before.mtimeNs === after.mtimeNs &&
-    before.ctimeNs === after.ctimeNs
+  db.prepare(`INSERT INTO roots(root,project,scope,local_identity) VALUES (?,?,?,?)
+    ON CONFLICT(root) DO UPDATE SET local_identity=excluded.local_identity`).run(
+    root,
+    project,
+    scope,
+    directoryIdentity(root),
   );
 }
 
-function retireLegacyMarkers(
+export function registerScopes(
   state: string,
-  plan: LegacyPlan,
-  sources: Map<string, LegacySource>,
-): void {
-  for (const binding of plan.bindings) {
-    const { root, id } = binding;
-    try {
-      const committed = resolveBinding(root, state);
-      if (
-        committed?.root !== root ||
-        committed.id !== id ||
-        !hasMatchingMarker(binding)
-      )
-        throw new Error("unverified migration");
-    } catch {
-      plan.skipped.push({ root, reason: "migration-verification-failed" });
-      continue;
-    }
-    const path = join(root, LEGACY_MARKER);
-    try {
-      if (!unchangedLegacySource(root, sources.get(root))) {
-        plan.skipped.push({ root, reason: "legacy-marker-changed" });
-        continue;
-      }
-      unlinkSync(path);
-      plan.removed.push(path);
-    } catch {
-      plan.skipped.push({ root, reason: "legacy-marker-cleanup-failed" });
-    }
-  }
-}
-
-export function importLegacy(
-  state: string,
-  path: string,
-  apply: boolean,
-): LegacyPlan {
-  const { plan, sources } = planLegacy(path);
-  if (!apply) return plan;
-  const db = catalog(state, true);
-  if (!db) throw new Error("catalog unavailable");
+  bindings: ScopeBinding[],
+  verify?: (binding: ScopeBinding) => void,
+) {
+  if (!bindings.length) return;
+  const db = scopeCatalog(state, true);
+  if (!db) throw new Error("scope catalog unavailable");
   try {
     withMarkers((created) =>
       transaction(db, () => {
-        const insert = db.prepare(
-          "INSERT OR IGNORE INTO projects VALUES (?, ?, ?)",
-        );
-        for (const p of plan.projects)
-          insert.run(p.id, p.name, JSON.stringify(p.aliases));
-        for (const b of plan.bindings) {
-          if (!unchangedLegacySource(b.root, sources.get(b.root)))
-            throw new Error(
-              "legacy marker changed before apply; retry the preview",
-            );
-          bind(db, b);
+        for (const binding of bindings) {
+          verify?.(binding);
+          bind(db, binding);
         }
-        for (const b of plan.bindings) ensureMarker(b, created);
+        for (const binding of bindings) ensureMarker(binding, created);
       }),
     );
   } finally {
     db.close();
   }
-  // Never remove a source marker inside a transaction that can still roll back.
-  retireLegacyMarkers(state, plan, sources);
-  return plan;
+}
+
+export function registerScope(
+  state: string,
+  value: Scope,
+  path: string,
+): ScopeBinding {
+  const binding = { ...parseScope(value), root: directory(path) };
+  registerScopes(state, [binding]);
+  return binding;
+}
+
+export function listProjects(state: string) {
+  const db = scopeCatalog(state, false);
+  if (!db) return [];
+  try {
+    const projects = new Map<string, { scope: string; root: string }[]>();
+    const rows = db
+      .prepare("SELECT project,scope,root FROM roots ORDER BY project,scope")
+      .all();
+    for (const row of rows) {
+      const { project, scope } = parseScope(row);
+      if (typeof row.root !== "string") throw new Error("invalid scope root");
+      const entries = projects.get(project) ?? [];
+      entries.push({ scope, root: row.root });
+      projects.set(project, entries);
+    }
+    return [...projects].map(([project, scopes]) => ({ project, scopes }));
+  } finally {
+    db.close();
+  }
+}
+
+export function registeredScope(
+  state: string,
+  value: Scope,
+): ScopeBinding | null {
+  const { project, scope } = parseScope(value);
+  const db = scopeCatalog(state, false);
+  if (!db) return null;
+  try {
+    const row = db
+      .prepare("SELECT root FROM roots WHERE project=? AND scope=?")
+      .get(project, scope);
+    if (typeof row?.root !== "string") return null;
+    const found = resolveScope(row.root, state);
+    return found && sameScope(found, value) ? found : null;
+  } finally {
+    db.close();
+  }
+}
+
+function stateSubdirectory(
+  state: string,
+  segments: string[],
+  write: boolean,
+): string | null {
+  let path = state;
+  try {
+    if (write) mkdirSync(path, { recursive: true, mode: 0o700 });
+    privatePath(path, "directory");
+    for (const segment of segments) {
+      path = join(path, segment);
+      if (write) {
+        try {
+          mkdirSync(path, { mode: 0o700 });
+        } catch (e) {
+          if (!(e instanceof Error && "code" in e && e.code === "EEXIST"))
+            throw e;
+        }
+      }
+      privatePath(path, "directory");
+    }
+    return path;
+  } catch (e) {
+    if (!write && missing(e)) return null;
+    throw e;
+  }
+}
+
+export function scopeIndexDirectory(
+  state: string,
+  value: Scope,
+  write: boolean,
+): string | null {
+  const { project, scope } = parseScope(value);
+  return stateSubdirectory(
+    state,
+    ["projects", project, "scopes", scope],
+    write,
+  );
+}
+
+export function indexedScopes(state: string, project: string): Scope[] {
+  const path = stateSubdirectory(
+    state,
+    ["projects", key(project), "scopes"],
+    false,
+  );
+  if (!path) return [];
+  return readdirSync(path, { withFileTypes: true }).flatMap((entry) => {
+    if (!entry.isDirectory()) return [];
+    try {
+      return [{ project, scope: key(entry.name) }];
+    } catch {
+      return [];
+    }
+  });
 }

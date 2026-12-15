@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -14,14 +15,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { importLegacy, importRegistered } from "../src/migration.ts";
 import { projectPiSession, readPiSnapshot } from "../src/pi-log.ts";
 import {
   SCOPE_MARKER,
+  directoryIdentity,
   ensureRegisteredScope,
-  importLegacy,
   listProjects,
-  registerProject,
-  resolveProject,
+  openDatabase,
+  registerScope,
+  resolveScope,
+  scopeIndexDirectory,
 } from "../src/projects.ts";
 import type { SessionSnapshot } from "../src/session-contract.ts";
 import { ingestSession, querySessions } from "../src/sessions.ts";
@@ -100,57 +104,58 @@ function piLog(cwd: string) {
 
 test("projects bind explicit roots, not nested repositories or matching origin paths", (t) => {
   const { a, b, state } = fixture(t);
-  const p = registerProject(state, "one", a, false);
-  assert.equal(resolveProject(a, state), p.id);
-  assert.equal(resolveProject(b, state), null);
+  const p = registerScope(state, { project: "one", scope: "a" }, a);
+  assert.deepEqual(resolveScope(a, state), p);
+  assert.equal(resolveScope(b, state), null);
   const child = join(a, "repo");
   mkdirSync(child);
-  assert.equal(resolveProject(child, state), p.id);
+  assert.deepEqual(resolveScope(child, state), p);
   writeFileSync(join(child, ".git"), "gitdir: arbitrary\n");
-  assert.equal(resolveProject(child, state), null);
-  registerProject(state, p.id, b, true);
-  assert.equal(resolveProject(b, state), p.id);
+  assert.equal(resolveScope(child, state), null);
+  assert.throws(() => registerScope(state, p, b), /another local root/);
+  const other = registerScope(state, { project: "one", scope: "b" }, b);
+  assert.deepEqual(resolveScope(b, state), other);
   assert.throws(
-    () => registerProject(state, "two", b, false),
+    () => registerScope(state, { project: "two", scope: "b" }, b),
     /different project/,
   );
   renameSync(b, `${b}-before-move`);
   mkdirSync(b);
-  assert.equal(resolveProject(b, state), null);
-  registerProject(state, p.id, b, true);
-  assert.equal(resolveProject(b, state), p.id);
+  assert.equal(resolveScope(b, state), null);
+  registerScope(state, other, b);
+  assert.deepEqual(resolveScope(b, state), other);
 });
 
 test("scope markers are not authorization and never overwrite a conflicting file", (t) => {
   const { a, b, state } = fixture(t);
-  const project = registerProject(state, "trusted", a, false);
+  const project = registerScope(state, { project: "trusted", scope: "a" }, a);
   const original = readFileSync(join(a, SCOPE_MARKER), "utf8");
   const copied = join(b, SCOPE_MARKER);
   writeFileSync(copied, original);
-  assert.equal(resolveProject(b, state), null);
+  assert.equal(resolveScope(b, state), null);
   assert.equal(ensureRegisteredScope(b, state), false);
   assert.throws(
-    () => registerProject(state, "another", b, false),
+    () => registerScope(state, { project: "another", scope: "b" }, b),
     /does not match/,
   );
   assert.deepEqual(
-    listProjects(state).map(({ id }) => id),
-    [project.id],
+    listProjects(state).map(({ project }) => project),
+    ["trusted"],
   );
   assert.equal(readFileSync(copied, "utf8"), original);
   const oldRootMarker = join(a, SCOPE_MARKER);
   unlinkSync(oldRootMarker);
-  assert.equal(resolveProject(a, state), project.id);
+  assert.deepEqual(resolveScope(a, state), project);
   assert.equal(ensureRegisteredScope(a, state), true);
-  assert.equal(
-    JSON.parse(readFileSync(oldRootMarker, "utf8")).projectId,
-    project.id,
-  );
+  assert.deepEqual(JSON.parse(readFileSync(oldRootMarker, "utf8")), {
+    project: "trusted",
+    scope: "a",
+  });
   writeFileSync(
     oldRootMarker,
-    JSON.stringify({ ...JSON.parse(original), projectId: "project_wrong" }),
+    JSON.stringify({ ...JSON.parse(original), project: "wrong" }),
   );
-  assert.throws(() => resolveProject(a, state), /does not match/);
+  assert.throws(() => resolveScope(a, state), /does not match/);
 });
 
 test("Pi projection stores public text only and preserves correct ancestry", async (t) => {
@@ -173,14 +178,19 @@ test("Pi projection stores public text only and preserves correct ancestry", asy
     ],
   );
   assert.doesNotMatch(JSON.stringify(projected), /HIDDEN_|OLD_HINDSIGHT/);
-  const p = registerProject(state, "one", a, false);
+  const { project, scope } = registerScope(
+    state,
+    { project: "one", scope: "a" },
+    a,
+  );
   assert.equal(ingestSession(state, projected).status, "indexed");
   assert.equal(ingestSession(state, projected).status, "unchanged");
   const around = (messageId: string) =>
     querySessions(state, a, {
       mode: "around",
       ref: {
-        projectId: p.id,
+        project,
+        scope,
         harness: "pi",
         sessionId: "example-run",
         messageId,
@@ -197,7 +207,7 @@ test("Pi projection stores public text only and preserves correct ancestry", asy
   assert.ok(fork.hasFork);
   assert.equal(fork.messages.length, 1);
   const db = new DatabaseSync(
-    join(state, "projects", p.id, "sessions.sqlite"),
+    join(state, "projects", project, "scopes", scope, "sessions.sqlite"),
     { readOnly: true },
   );
   try {
@@ -212,8 +222,8 @@ test("Pi projection stores public text only and preserves correct ancestry", asy
 
 test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cross-project ID collision", (t) => {
   const { a, b, state } = fixture(t);
-  const one = registerProject(state, "one", a, false);
-  registerProject(state, "two", b, false);
+  registerScope(state, { project: "one", scope: "a" }, a);
+  registerScope(state, { project: "two", scope: "b" }, b);
   const first = snapshot(
     a,
     '세션을 검색합니다. 맥락 rev.2 npm으로 password="synthetic_secret_for_test"',
@@ -226,7 +236,7 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   ingestSession(state, snapshot(b, "세션을 별도 프로젝트에 저장했습니다."));
   const find = (text: string) => {
     const r = querySessions(state, a, { mode: "search", text });
-    assert.ok(r.hits);
+    assert.ok("hits" in r && r.hits);
     return r.hits;
   };
   assert.equal(find("세션").length, 2);
@@ -247,7 +257,7 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
       querySessions(state, a, {
         mode: "search",
         text: "세션",
-        projectId: one.id,
+        project: "one",
       }),
     /project override/,
   );
@@ -258,7 +268,97 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   assert.equal(find("수정").length, 0);
 });
 
-test("legacy apply removes only verified markers after preserving IDs and aliases", (t) => {
+test("identical session IDs are isolated per scope, with project-wide and explicit cross-project search", (t) => {
+  const { a, b, root, state } = fixture(t);
+  const c = join(root, "c");
+  mkdirSync(c);
+  registerScope(state, { project: "shared", scope: "a" }, a);
+  registerScope(state, { project: "shared", scope: "b" }, b);
+  registerScope(state, { project: "other", scope: "a" }, c);
+  for (const [cwd, text] of [
+    [a, "검색 첫 폴더"],
+    [b, "검색 두 번째 폴더"],
+    [c, "검색 외부 프로젝트"],
+  ] as const)
+    ingestSession(state, snapshot(cwd, text));
+  const q = { mode: "search", text: "검색" };
+  const result = querySessions(state, a, q);
+  assert.ok("hits" in result && result.hits);
+  assert.deepEqual(
+    result.hits.map(({ ref }) => `${ref.project}/${ref.scope}`),
+    ["shared/a", "shared/b"],
+  );
+  const expanded = querySessions(state, a, q, ["other"]);
+  assert.ok("hits" in expanded && expanded.hits);
+  const others = expanded.hits.filter(({ ref }) => ref.project === "other");
+  assert.equal(others.length, 1);
+  assert.ok(others[0]);
+  const ref = { mode: "around", ref: others[0].ref };
+  assert.equal(querySessions(state, a, ref).status, "not-found");
+  assert.equal(querySessions(state, a, ref, ["other"]).status, "ok");
+  ingestSession(state, { ...snapshot(b, ""), messages: [] });
+  const after = querySessions(state, a, q);
+  assert.ok("hits" in after && after.hits);
+  assert.deepEqual(
+    after.hits.map(({ ref }) => ref.scope),
+    ["a"],
+  );
+});
+
+test("a portable marker and scope DB work on a new checkout after explicit registration", (t) => {
+  const { root, a, b, state } = fixture(t);
+  const selection = { project: "portable", scope: "src" };
+  registerScope(state, selection, a);
+  ingestSession(state, snapshot(a, "이동한 데이터"));
+  const target = join(root, "new-machine-state");
+  const from = scopeIndexDirectory(state, selection, false);
+  const to = scopeIndexDirectory(target, selection, true);
+  assert.ok(from && to);
+  copyFileSync(join(from, "sessions.sqlite"), join(to, "sessions.sqlite"));
+  writeFileSync(
+    join(b, SCOPE_MARKER),
+    JSON.stringify({ ...selection, metadata: "allowed" }),
+  );
+  const q = { mode: "search", text: "데이터" };
+  assert.equal(querySessions(target, b, q).status, "unregistered");
+  registerScope(target, selection, b);
+  const result = querySessions(target, b, q);
+  assert.ok("hits" in result && result.hits);
+  assert.equal(result.hits[0]?.ref.scope, "src");
+});
+
+test("import-registered migrates verified roots but leaves the old index intact", (t) => {
+  const { a, b, state } = fixture(t);
+  const old = openDatabase(join(state, "projects.sqlite"), true);
+  assert.ok(old);
+  const id = "project_previous";
+  try {
+    old.exec(
+      "CREATE TABLE projects(project_id TEXT, name TEXT); CREATE TABLE roots(root TEXT, project_id TEXT, local_identity TEXT);",
+    );
+    old.prepare("INSERT INTO projects VALUES (?,?)").run(id, "Old Project");
+    const row = old.prepare("INSERT INTO roots VALUES (?,?,?)");
+    row.run(realpathSync(a), id, directoryIdentity(realpathSync(a)));
+    row.run(realpathSync(b), id, "different-checkout");
+  } finally {
+    old.close();
+  }
+  const path = join(state, "projects", id, "sessions.sqlite");
+  openDatabase(path, true)?.close();
+  const preview = importRegistered(state, false);
+  assert.deepEqual(preview.bindings, [
+    { project: "old-project", scope: "a", root: realpathSync(a) },
+  ]);
+  assert.deepEqual(preview.legacyIndexes, [path]);
+  assert.equal(preview.skipped.length, 1);
+  assert.equal(resolveScope(a, state), null);
+  importRegistered(state, true);
+  assert.equal(resolveScope(a, state)?.project, "old-project");
+  assert.equal(resolveScope(b, state), null);
+  assert.ok(readFileSync(path));
+});
+
+test("legacy apply removes only verified markers after writing readable keys", (t) => {
   const { a, b, root, state } = fixture(t);
   const path = join(root, "legacy.json");
   const good = join(a, ".pi-memory-scope.json");
@@ -304,31 +404,34 @@ test("legacy apply removes only verified markers after preserving IDs and aliase
   });
   writeFileSync(path, original);
   const result = importLegacy(state, path, false);
-  assert.deepEqual(result.projects, [
-    { id: "project_keep", name: "Keep", aliases: ["previous"] },
+  assert.deepEqual(result.bindings, [
+    { project: "keep", scope: "a", root: realpathSync(a) },
   ]);
   assert.equal(result.skipped.length, 2);
   assert.deepEqual(result.removed, []);
   assert.equal(readFileSync(good, "utf8"), marker);
-  assert.equal(resolveProject(a, state), null);
+  assert.equal(resolveScope(a, state), null);
   const migrated = join(a, ".session-search.json");
   assert.throws(() => readFileSync(migrated), { code: "ENOENT" });
   const canonicalSource = realpathSync(good);
   assert.deepEqual(importLegacy(state, path, true).removed, [canonicalSource]);
   assert.deepEqual(JSON.parse(readFileSync(migrated, "utf8")), {
-    version: 1,
-    projectId: "project_keep",
-    scopeId: "scope_a",
+    project: "keep",
+    scope: "a",
   });
   assert.throws(() => readFileSync(join(b, SCOPE_MARKER)), { code: "ENOENT" });
-  assert.equal(resolveProject(a, state), "project_keep");
-  assert.equal(resolveProject(b, state), null);
+  assert.deepEqual(resolveScope(a, state), {
+    project: "keep",
+    scope: "a",
+    root: realpathSync(a),
+  });
+  assert.equal(resolveScope(b, state), null);
   assert.equal(readFileSync(path, "utf8"), original);
   assert.throws(() => readFileSync(good), { code: "ENOENT" });
   assert.equal(readFileSync(stale, "utf8"), marker);
   assert.equal(readFileSync(unrelated, "utf8"), unrelatedData);
   assert.deepEqual(importLegacy(state, path, true).removed, []);
-  assert.equal(resolveProject(a, state), "project_keep");
+  assert.equal(resolveScope(a, state)?.project, "keep");
 });
 
 test("a conflicting marker rolls back the whole legacy apply", (t) => {
@@ -351,11 +454,7 @@ test("a conflicting marker rolls back the whole legacy apply", (t) => {
       scopes,
     }),
   );
-  const conflict = JSON.stringify({
-    version: 1,
-    projectId: id,
-    scopeId: "scope_other",
-  });
+  const conflict = JSON.stringify({ project: "legacy", scope: "other" });
   writeFileSync(join(b, SCOPE_MARKER), conflict);
   assert.throws(() => importLegacy(state, catalog, true), /does not match/);
   assert.deepEqual(listProjects(state), []);
@@ -386,24 +485,32 @@ test("CLI imports Pi and a non-Pi envelope from different roots of one project",
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
-  const project = run(["project", "add", "test-project"]);
-  run(["project", "link", project.id, b]);
-  const [header, entries] = piLog(a);
+  run(["project", "add", "test-project", "a"]);
+  run(["project", "add", "test-project", "b", b]);
+  const [header, entries] = piLog("/old-machine/deleted-checkout");
   const file = join(root, "history.jsonl");
   writeFileSync(
     file,
     [header, ...entries].map((e) => JSON.stringify(e)).join("\n"),
   );
-  run(["ingest", "--pi", file]);
+  run(["ingest", "--pi", file, "--scope", "test-project/a"]);
   run(
     ["ingest"],
     snapshot(b, "설치 기록은 다른 하네스에도 있습니다.", "non-pi-test"),
   );
-  const result = run(["query"], { mode: "search", text: "설치" });
+  const other = join(root, "elsewhere");
+  mkdirSync(other);
+  run(["project", "add", "other-project", "src", other]);
+  run(["ingest"], snapshot(other, "설치 다른 프로젝트", "external"));
+  const q = { mode: "search", text: "설치" };
+  const harnesses = (result: { hits: { ref: { harness: string } }[] }) =>
+    new Set(result.hits.map(({ ref }) => ref.harness));
   assert.deepEqual(
-    new Set(
-      result.hits.map((x: { ref: { harness: string } }) => x.ref.harness),
-    ),
+    harnesses(run(["query"], q)),
     new Set(["pi", "non-pi-test"]),
+  );
+  assert.deepEqual(
+    harnesses(run(["query", "--project", "other-project"], q)),
+    new Set(["pi", "non-pi-test", "external"]),
   );
 });

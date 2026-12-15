@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -10,11 +10,12 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { ingestSession } from "../src/sessions.ts";
 import {
   SCOPE_MARKER,
   listProjects,
-  registerProject,
-  resolveProject,
+  registerScope,
+  resolveScope,
 } from "../src/projects.ts";
 
 const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
@@ -60,6 +61,11 @@ async function fixture(t: TestContext) {
     const runner = session.extensionRunner;
     const tool = runner.getToolDefinition("session_query");
     assert.ok(tool);
+    assert.ok(
+      tool.promptGuidelines?.some((rule) =>
+        rule.includes("Proactively use session_query"),
+      ),
+    );
     assert.equal(runner.getToolDefinition("hindsight_memory"), undefined);
     return { runner, tool };
   };
@@ -75,6 +81,7 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
     sessionManager: SessionManager,
     choose: (options: string[]) => string | undefined,
     mode: "tui" | "rpc" = "tui",
+    confirm = false,
   ) => {
     const { runner } = await setup(sessionManager);
     runner.setUIContext(
@@ -83,8 +90,11 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
         async select(_title, options) {
           return choose(options);
         },
-        async input() {
-          return "새 프로젝트";
+        async input(title, suggestion) {
+          return title === "새 프로젝트 키" ? "my-project" : suggestion;
+        },
+        async confirm() {
+          return confirm;
         },
         notify(_message, severity) {
           assert.notEqual(severity, "warning");
@@ -112,25 +122,39 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
   );
   const [project] = listProjects(state);
   assert.ok(project);
-  assert.equal(project.name, "새 프로젝트");
-  assert.equal(resolveProject(nested, state), project.id);
+  assert.equal(project.project, "my-project");
+  assert.equal(resolveScope(nested, state)?.project, project.project);
   const original = await readFile(join(cwd, SCOPE_MARKER), "utf8");
   await start(SessionManager.create(nested, logs), unexpected);
   assert.equal(prompts, 0);
   assert.equal(await readFile(join(cwd, SCOPE_MARKER), "utf8"), original);
   await start(SessionManager.create(worktree, logs), (choices) =>
-    choices.find((c) => c.includes(project.id)),
+    choices.find((c) => c === project.project),
   );
   const other = JSON.parse(
     await readFile(join(worktree, SCOPE_MARKER), "utf8"),
   );
-  assert.equal(other.projectId, project.id);
-  assert.notEqual(other.scopeId, JSON.parse(original).scopeId);
+  assert.deepEqual(other, { project: "my-project", scope: "worktree" });
+  assert.deepEqual(JSON.parse(original), {
+    project: "my-project",
+    scope: "project",
+  });
+  const moved = join(dir, "moved-root");
+  await mkdir(moved);
+  await writeFile(
+    join(moved, SCOPE_MARKER),
+    JSON.stringify({ project: "elsewhere", scope: "src" }),
+  );
+  await start(SessionManager.create(moved, logs), unexpected);
+  assert.equal(resolveScope(moved, state), null);
+  await start(SessionManager.create(moved, logs), unexpected, "tui", true);
+  assert.equal(resolveScope(moved, state)?.project, "elsewhere");
+  assert.equal(prompts, 0);
 });
 
 test("real Pi loader indexes persisted sessions and drops old Hindsight context without restoring it", async (t) => {
   const { cwd, logs, state, setup } = await fixture(t);
-  registerProject(state, "foo", cwd, false);
+  registerScope(state, { project: "foo", scope: "src" }, cwd);
   const persisted = SessionManager.create(cwd, logs);
   const { runner, tool } = await setup(persisted);
   persisted.appendMessage({
@@ -180,4 +204,89 @@ test("real Pi loader indexes persisted sessions and drops old Hindsight context 
   });
   await transient.emit({ type: "agent_settled", aborted: false });
   assert.equal((await query("일회용문장")).hits.length, 0);
+});
+
+test("Pi reports an indexing failure once without leaking raw text and reports it again after recovery", async (t) => {
+  const { cwd, logs, state, setup } = await fixture(t);
+  registerScope(state, { project: "foo", scope: "src" }, cwd);
+  const persisted = SessionManager.create(cwd, logs);
+  const { runner } = await setup(persisted);
+  persisted.appendMessage({
+    role: "user",
+    content: "복구할 세션",
+    timestamp: Date.now(),
+  });
+  const file = persisted.getSessionFile();
+  assert.ok(file);
+  const original = await readFile(file, "utf8");
+  const warnings: string[] = [];
+  runner.setUIContext(
+    {
+      ...runner.getUIContext(),
+      notify(message, severity) {
+        assert.equal(severity, "warning");
+        warnings.push(message);
+      },
+    },
+    "tui",
+  );
+
+  const settle = () => runner.emit({ type: "agent_settled", aborted: false });
+  const malformed = `${original}\nPRIVATE_MALFORMED_RECORD\n`;
+  await writeFile(file, malformed);
+  await settle();
+  await settle();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? "", /잘못된 JSON/);
+  assert.doesNotMatch(warnings[0] ?? "", /PRIVATE_MALFORMED_RECORD/);
+
+  await writeFile(file, original);
+  await settle();
+  assert.equal(warnings.length, 1);
+  await writeFile(file, malformed);
+  await settle();
+  assert.equal(warnings.length, 2);
+});
+
+test("Pi expands search only via the user command and clears the choice on session start", async (t) => {
+  const { dir, cwd, logs, state, setup } = await fixture(t);
+  const other = join(dir, "other-project");
+  await mkdir(other);
+  registerScope(state, { project: "foo", scope: "src" }, cwd);
+  registerScope(state, { project: "bar", scope: "src" }, other);
+  ingestSession(state, {
+    version: 1,
+    harness: "pi",
+    sessionId: "one",
+    cwd: other,
+    messages: [
+      {
+        id: "a1",
+        parentId: null,
+        role: "user",
+        at: "2026-12-10T12:00:00Z",
+        text: "허용해야 검색됩니다",
+      },
+    ],
+  });
+  const { runner, tool } = await setup(SessionManager.create(cwd, logs));
+  const run = async () => {
+    const response = await tool.execute(
+      "probe",
+      { mode: "search", text: "허용" },
+      undefined,
+      undefined,
+      runner.createToolContext("probe", undefined),
+    );
+    const first = response.content[0];
+    assert.ok(first?.type === "text");
+    return JSON.parse(first.text).hits;
+  };
+  assert.deepEqual(await run(), []);
+  const command = runner.getCommand("session-search-projects");
+  assert.ok(command);
+  await command.handler("bar", runner.createCommandContext());
+  assert.equal((await run())[0].ref.project, "bar");
+  await runner.emit({ type: "session_start", reason: "reload" });
+  assert.deepEqual(await run(), []);
 });

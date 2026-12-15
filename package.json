@@ -1,6 +1,6 @@
 {
   "name": "@dudong2/session-search",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dudong2/session-search.git"
@@ -10,6 +10,7 @@
   },
   "files": [
     "index.ts",
+    "omp.ts",
     "dist",
     "src",
     "THIRD_PARTY_NOTICES"

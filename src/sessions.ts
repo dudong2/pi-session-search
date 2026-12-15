@@ -1,9 +1,23 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { openDatabase, resolveProject, transaction } from "./projects.ts";
+import {
+  type Scope,
+  indexedScopes,
+  key,
+  openDatabase,
+  parseScope,
+  registeredScope,
+  resolveScope,
+  scopeIndexDirectory,
+  transaction,
+} from "./projects.ts";
 import { identifier, object, parseSnapshot } from "./session-contract.ts";
-import type { Role, SessionMessage } from "./session-contract.ts";
+import type {
+  Role,
+  SessionMessage,
+  SessionSnapshot,
+} from "./session-contract.ts";
 
 const schema = `
   CREATE TABLE IF NOT EXISTS sessions (
@@ -21,11 +35,10 @@ const schema = `
   CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(tokens, tokenize='unicode61');
 `;
 
-function forProject(state: string, project: string, write: boolean) {
-  const db = openDatabase(
-    join(state, "projects", project, "sessions.sqlite"),
-    write,
-  );
+function forScope(state: string, scope: Scope, write: boolean) {
+  const root = scopeIndexDirectory(state, scope, write);
+  if (!root) return null;
+  const db = openDatabase(join(root, "sessions.sqlite"), write);
   if (db && write) {
     try {
       db.exec(schema);
@@ -76,13 +89,26 @@ function redact(value: string): string {
     );
 }
 
-export function ingestSession(state: string, input: unknown) {
+export function ingestSession(state: string, input: unknown, target?: Scope) {
   const snapshot = parseSnapshot(input);
-  const projectId = resolveProject(snapshot.cwd, state);
-  if (!projectId) return { status: "unregistered" as const };
+  const binding = target
+    ? registeredScope(state, target)
+    : resolveScope(snapshot.cwd, state);
+  if (!binding) return { status: "unregistered" as const };
+  return indexScopeSnapshot(state, snapshot, binding);
+}
+
+// The bulk operator can explicitly map historical folders to offline scopes.
+export function indexScopeSnapshot(
+  state: string,
+  snapshot: SessionSnapshot,
+  scope: Scope,
+  options: { preserveExisting?: boolean } = {},
+) {
+  const location = parseScope(scope);
   if (!snapshot.messages.length) {
-    const existing = forProject(state, projectId, false);
-    if (!existing) return { status: "empty" as const, projectId };
+    const existing = forScope(state, location, false);
+    if (!existing) return { status: "empty" as const, ...location };
     existing.close();
   }
   const { harness, sessionId } = snapshot;
@@ -93,8 +119,8 @@ export function ingestSession(state: string, input: unknown) {
   const digest = createHash("sha256")
     .update(JSON.stringify(messages))
     .digest("hex");
-  const db = forProject(state, projectId, true);
-  if (!db) throw new Error("project DB unavailable");
+  const db = forScope(state, location, true);
+  if (!db) throw new Error("scope DB unavailable");
   try {
     return transaction(db, () => {
       const previous = db
@@ -103,12 +129,9 @@ export function ingestSession(state: string, input: unknown) {
       if (previous?.digest === digest)
         return {
           status: "unchanged" as const,
-          projectId,
+          ...location,
           messages: messages.length,
         };
-      db.prepare(
-        "INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET digest=excluded.digest",
-      ).run(harness, sessionId, digest);
       const existing = new Map(
         db
           .prepare(
@@ -117,6 +140,17 @@ export function ingestSession(state: string, input: unknown) {
           .all(harness, sessionId)
           .map((r) => [String(r.message_id), r]),
       );
+      if (options.preserveExisting && existing.size) {
+        const incoming = new Map(messages.map((m) => [m.id, m]));
+        for (const [id, current] of existing) {
+          const next = incoming.get(id);
+          if (!next || !matchesMessage(current, next))
+            return { status: "existing-conflict" as const, ...location };
+        }
+      }
+      db.prepare(
+        "INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET digest=excluded.digest",
+      ).run(harness, sessionId, digest);
       const removeIndex = db.prepare("DELETE FROM search_fts WHERE rowid=?");
       const removeMessage = db.prepare("DELETE FROM messages WHERE rowid=?");
       const insert = db.prepare(`
@@ -132,13 +166,7 @@ export function ingestSession(state: string, input: unknown) {
       for (const m of messages) {
         const current = existing.get(m.id);
         existing.delete(m.id);
-        if (
-          current?.parent_id === m.parentId &&
-          current.role === m.role &&
-          current.at === m.at &&
-          current.body === m.text
-        )
-          continue;
+        if (current && matchesMessage(current, m)) continue;
         if (current) removeIndex.run(current.rowid ?? null);
         const row = insert.get(
           harness,
@@ -160,7 +188,7 @@ export function ingestSession(state: string, input: unknown) {
       }
       return {
         status: "indexed" as const,
-        projectId,
+        ...location,
         messages: messages.length,
       };
     });
@@ -169,8 +197,19 @@ export function ingestSession(state: string, input: unknown) {
   }
 }
 
-type Ref = {
-  projectId: string;
+function matchesMessage(
+  current: Record<string, SQLInputValue>,
+  next: SessionMessage,
+): boolean {
+  return (
+    current.parent_id === next.parentId &&
+    current.role === next.role &&
+    current.at === next.at &&
+    current.body === next.text
+  );
+}
+
+type Ref = Scope & {
   harness: string;
   sessionId: string;
   messageId: string;
@@ -239,14 +278,14 @@ export function parseQuery(input: unknown): Query {
     const ref = object(q.ref);
     if (
       !Object.keys(ref).every((key) =>
-        ["projectId", "harness", "sessionId", "messageId"].includes(key),
+        ["project", "scope", "harness", "sessionId", "messageId"].includes(key),
       )
     )
       throw new Error("invalid reference");
     return {
       mode: "around",
       ref: {
-        projectId: identifier(ref.projectId),
+        ...parseScope(ref),
         harness: identifier(ref.harness),
         sessionId: identifier(ref.sessionId),
         messageId: identifier(ref.messageId),
@@ -258,34 +297,38 @@ export function parseQuery(input: unknown): Query {
   throw new Error("expected search or around without a project override");
 }
 
-function reference(projectId: string, r: Row): Ref {
+function reference(location: Scope, r: Row): Ref {
   return {
-    projectId,
+    project: location.project,
+    scope: location.scope,
     harness: r.harness,
     sessionId: r.session_id,
     messageId: r.message_id,
   };
 }
 
-function search(db: DatabaseSync, projectId: string, q: Search) {
+function search(db: DatabaseSync, location: Scope, q: Search) {
   const needle = normalize(q.text);
   const tokens = [...new Set(searchTokens(needle))].slice(0, 40);
   if (!tokens.length) return [];
   // Only generated letter/number tokens enter the FTS expression. SQL literals
   // and refinements are parameterized independently.
   const match = tokens.map((t) => `"${t}"`).join(" OR ");
-  const sql = `SELECT m.* FROM search_fts JOIN messages m ON m.rowid=search_fts.rowid
+  const sql = `SELECT m.*, (instr(m.normalized, ?) > 0) AS exact
+    FROM search_fts JOIN messages m ON m.rowid=search_fts.rowid
     WHERE search_fts MATCH ?
-    ORDER BY (instr(m.normalized, ?) > 0) DESC, bm25(search_fts), m.at DESC, m.rowid ASC LIMIT ?`;
+    ORDER BY exact DESC, bm25(search_fts), m.at DESC, m.rowid ASC LIMIT ?`;
   return db
     .prepare(sql)
-    .all(match, needle, q.limit)
-    .map((entry) => {
+    .all(needle, match, q.limit)
+    .map((entry, rank) => {
       const r = readRow(entry);
       const hit = r.body.toLowerCase().indexOf(needle);
       const start = Math.max(0, hit - 100);
       return {
-        ref: reference(projectId, r),
+        exact: Number(entry.exact),
+        rank,
+        ref: reference(location, r),
         at: r.at,
         role: r.role,
         excerpt:
@@ -297,7 +340,7 @@ function search(db: DatabaseSync, projectId: string, q: Search) {
 }
 
 function around(db: DatabaseSync, q: Around) {
-  const { projectId, harness, sessionId, messageId } = q.ref;
+  const { harness, sessionId, messageId } = q.ref;
   const get = db.prepare(
     "SELECT * FROM messages WHERE harness=? AND session_id=? AND message_id=?",
   );
@@ -332,7 +375,7 @@ function around(db: DatabaseSync, q: Around) {
   return {
     hasFork,
     messages: rows.map((r) => ({
-      ref: reference(projectId, r),
+      ref: reference(q.ref, r),
       focus: r.message_id === focus.message_id,
       at: r.at,
       role: r.role satisfies SessionMessage["role"],
@@ -342,30 +385,61 @@ function around(db: DatabaseSync, q: Around) {
   };
 }
 
-export function querySessions(state: string, cwd: string, query: unknown) {
+function searchProjects(state: string, projects: Set<string>, query: Search) {
+  const hits: ReturnType<typeof search> = [];
+  for (const project of projects) {
+    for (const scope of indexedScopes(state, project)) {
+      const db = forScope(state, scope, false);
+      if (!db) continue;
+      try {
+        hits.push(...search(db, scope, query));
+      } finally {
+        db.close();
+      }
+    }
+  }
+  // BM25 scores are local to each corpus. Merge by exactness and within-scope rank.
+  hits.sort(
+    (a, b) =>
+      b.exact - a.exact ||
+      a.rank - b.rank ||
+      b.at.localeCompare(a.at) ||
+      a.ref.project.localeCompare(b.ref.project) ||
+      a.ref.scope.localeCompare(b.ref.scope),
+  );
+  return hits
+    .slice(0, query.limit)
+    .map(({ exact: _exact, rank: _rank, ...hit }) => hit);
+}
+
+export function querySessions(
+  state: string,
+  cwd: string,
+  query: unknown,
+  additionalProjects: readonly string[] = [],
+) {
   const q = parseQuery(query);
-  const projectId = resolveProject(cwd, state);
-  if (!projectId) return { status: "unregistered" as const };
-  if (q.mode === "around" && q.ref.projectId !== projectId)
-    return { status: "not-found" as const, projectId };
-  const db = forProject(state, projectId, false);
-  if (!db)
-    return q.mode === "search"
-      ? { status: "ok" as const, projectId, hits: [] }
-      : { status: "not-found" as const, projectId };
+  const binding = resolveScope(cwd, state);
+  if (!binding) return { status: "unregistered" as const };
+  if (additionalProjects.length > 20)
+    throw new Error("at most 20 additional projects");
+  const { project } = binding;
+  const allowed = new Set([project, ...additionalProjects.map(key)]);
+  if (q.mode === "search")
+    return {
+      status: "ok" as const,
+      project,
+      hits: searchProjects(state, allowed, q),
+    };
+  const notFound = { status: "not-found" as const, project };
+  if (!allowed.has(q.ref.project)) return notFound;
+  const db = forScope(state, q.ref, false);
+  if (!db) return notFound;
   try {
-    if (q.mode === "search")
-      return {
-        status: "ok" as const,
-        projectId,
-        hits: search(db, projectId, q),
-      };
     // A neighboring-turn read must not mix two concurrently imported snapshots.
     db.exec("BEGIN");
     const result = around(db, q);
-    return result
-      ? { status: "ok" as const, projectId, ...result }
-      : { status: "not-found" as const, projectId };
+    return result ? { status: "ok" as const, project, ...result } : notFound;
   } finally {
     db.close();
   }

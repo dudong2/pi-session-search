@@ -1,23 +1,39 @@
 #!/usr/bin/env node
+import { resolve } from "node:path";
 import { stdin } from "node:process";
-import { readPiSnapshot } from "./pi-log.ts";
+import { importLegacy, importRegistered } from "./migration.ts";
 import {
-  importLegacy,
+  type Scope,
+  key,
   listProjects,
-  registerProject,
+  parseScope,
+  readScopeMarker,
+  registerScope,
   stateDirectory,
+  suggestedProjectRoot,
 } from "./projects.ts";
-import { MAX_INPUT } from "./session-contract.ts";
 import { ingestSession, querySessions } from "./sessions.ts";
+import { bulkIngestTranscripts } from "./transcript-bulk.ts";
+import {
+  type TranscriptHarness,
+  readTranscriptSnapshot,
+} from "./transcript-log.ts";
 
-const help = `session-search ingest                     # v1 session JSON on stdin
-session-search ingest --pi SESSION.jsonl   # import an existing Pi log
-session-search query                      # query JSON on stdin, bound to cwd
+const help = `session-search ingest [--pi SESSION.jsonl | --omp SESSION.jsonl] [--scope PROJECT/SCOPE]
+  Reads a v1 snapshot on stdin without --pi/--omp. --scope targets a previously registered scope.
+session-search ingest (--pi-dir | --omp-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
+  Preview by default. --apply requires every selected session to be mapped and readable.
+  OMP directory imports read main sessions, not nested subagents or tool journals.
+session-search query [--project KEY]...   # query JSON on stdin; add projects explicitly
 session-search project list
-session-search project add NAME [PATH]
-session-search project link PROJECT_ID [PATH]
+session-search project add PROJECT SCOPE [PATH]
+session-search project restore [PATH]     # explicitly trust a portable .session-search.json
+session-search project import-registered [--apply]
 session-search project import-legacy CATALOG.json [--apply]
-  Preview by default; --apply writes .session-search.json and removes verified .pi-memory-scope.json files.`;
+  Both imports preview by default. Neither moves old indexes or imports logs.
+  Legacy --apply removes only verified .pi-memory-scope.json files.`;
+
+const MAX_STDIN_BYTES = 32 * 1024 * 1024;
 
 async function readInput(): Promise<unknown> {
   const buffers: Buffer[] = [];
@@ -25,41 +41,115 @@ async function readInput(): Promise<unknown> {
   for await (const part of stdin) {
     const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
     bytes += buf.length;
-    if (bytes > MAX_INPUT) throw new Error("input too large");
+    if (bytes > MAX_STDIN_BYTES)
+      throw new Error("JSON on stdin exceeds 32 MiB");
     buffers.push(buf);
   }
   return JSON.parse(Buffer.concat(buffers).toString("utf8"));
 }
 
-async function run(args: string[]) {
-  const [command, action, value, path] = args;
-  const state = stateDirectory();
-  if (command === "ingest") {
-    if (args.length === 1) return ingestSession(state, await readInput());
-    if (args.length === 3 && action === "--pi" && value)
-      return ingestSession(state, await readPiSnapshot(value));
+function usage(): never {
+  throw new Error("invalid usage (see --help)");
+}
+
+async function ingestDirectory(
+  harness: TranscriptHarness,
+  state: string,
+  args: string[],
+) {
+  const [root, ...flags] = args;
+  if (!root || root.startsWith("--")) return usage();
+  let map: string | undefined;
+  let apply = false;
+  for (let i = 0; i < flags.length; i++) {
+    if (flags[i] === "--apply" && !apply) apply = true;
+    else if (flags[i] === "--map" && map === undefined) {
+      const value = flags[++i];
+      if (!value || value.startsWith("--")) return usage();
+      map = value;
+    } else return usage();
   }
-  if (command === "query" && args.length === 1)
-    return querySessions(state, process.cwd(), await readInput());
+  const report = await bulkIngestTranscripts(
+    harness,
+    state,
+    resolve(root),
+    map,
+    apply,
+  );
+  if (report.status === "blocked" || report.status === "incomplete")
+    process.exitCode = 1;
+  return report;
+}
+
+async function ingest(state: string, args: string[]) {
+  if (args[0] === "--pi-dir" || args[0] === "--omp-dir")
+    return ingestDirectory(
+      args[0] === "--pi-dir" ? "pi" : "omp",
+      state,
+      args.slice(1),
+    );
+  let file: { path: string; harness: TranscriptHarness } | undefined;
+  let target: Scope | undefined;
+  for (let i = 0; i < args.length; i += 2) {
+    const value = args[i + 1];
+    if (!value || value.startsWith("--")) return usage();
+    const flag = args[i];
+    if ((flag === "--pi" || flag === "--omp") && file === undefined) {
+      file = { path: value, harness: flag === "--pi" ? "pi" : "omp" };
+    } else if (flag === "--scope" && target === undefined) {
+      const [project, scope, ...rest] = value.split("/");
+      if (rest.length) return usage();
+      target = parseScope({ project, scope });
+    } else return usage();
+  }
+  return ingestSession(
+    state,
+    file
+      ? await readTranscriptSnapshot(file.harness, file.path)
+      : await readInput(),
+    target,
+  );
+}
+
+async function run(args: string[]) {
+  const [command, action, value, extra, path] = args;
+  const state = stateDirectory();
+  if (command === "ingest") return ingest(state, args.slice(1));
+  if (command === "query") {
+    const projects: string[] = [];
+    for (let i = 1; i < args.length; i += 2) {
+      if (args[i] !== "--project" || !args[i + 1]) return usage();
+      projects.push(key(args[i + 1]));
+    }
+    return querySessions(state, process.cwd(), await readInput(), projects);
+  }
   if (command === "project") {
     if (action === "list" && args.length === 2) return listProjects(state);
-    if ((action === "add" || action === "link") && value && args.length <= 4) {
-      const { resolve } = await import("node:path");
-      return registerProject(
+    if (action === "add" && value && extra && args.length <= 5)
+      return registerScope(
         state,
-        value,
+        { project: value, scope: extra },
         resolve(path ?? "."),
-        action === "link",
       );
+    if (action === "restore" && args.length <= 3) {
+      const root = suggestedProjectRoot(resolve(value ?? "."));
+      const marker = readScopeMarker(root);
+      if (!marker) throw new Error("no .session-search.json to restore");
+      return registerScope(state, marker, root);
     }
+    if (
+      action === "import-registered" &&
+      (args.length === 2 || (args.length === 3 && value === "--apply"))
+    )
+      return importRegistered(state, value === "--apply");
     if (
       action === "import-legacy" &&
       value &&
-      (args.length === 3 || (args.length === 4 && path === "--apply"))
+      (args.length === 3 || (args.length === 4 && extra === "--apply"))
     )
-      return importLegacy(state, value, path === "--apply");
+      return importLegacy(state, value, extra === "--apply");
   }
-  throw new Error("invalid usage (see --help)");
+  return usage();
 }
 
 const args = process.argv.slice(2);

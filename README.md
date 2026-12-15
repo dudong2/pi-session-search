@@ -1,23 +1,25 @@
 # session-search
 
-프로젝트별 로컬 세션 검색 도구입니다. 하나의 npm 패키지에 하네스 독립 CLI와 Pi 어댑터가 들어 있습니다. Pi가 아닌 하네스도 Pi SDK를 설치하지 않고 CLI를 호출할 수 있습니다. OMP, Claude Code, Codex 전용 어댑터는 포함되어 있지 않습니다.
+프로젝트별 로컬 세션 검색 도구입니다. 하네스 독립 CLI와 Pi·OMP 어댑터가 같은 로컬 인덱스를 사용합니다. Claude Code·Codex는 전용 어댑터 없이 아래 공용 입력 형식을 사용할 수 있습니다.
 
 ## 설치
 
-Pi에서는 `pi install git:github.com/dudong2/session-search`로 연결합니다. CLI를 소스에서 쓰려면 저장소를 클론한 뒤 `npm ci`와 `npm run build`를 실행하고 `node dist/cli.js`를 사용합니다.
+Pi에서는 `pi install git:github.com/dudong2/session-search`로 연결합니다. OMP 19.4.4에서는 체크아웃을 `omp -e /absolute/path/to/session-search/omp.ts`로 로드합니다. CLI를 소스에서 쓰려면 저장소를 클론한 뒤 `npm ci`와 `npm run build`를 실행하고 `node dist/cli.js`를 사용합니다.
 
 ## 사용
 
 ```sh
-session-search project add my-project /absolute/path/to/project
+session-search project add pi-improvement pi-extensions /absolute/path/to/pi-extensions
+session-search project add pi-improvement pi-backup /absolute/path/to/pi-backup
 session-search project list
-session-search project link <project-id> /absolute/path/to/another-worktree
 session-search ingest --pi /absolute/path/to/session.jsonl
-cd /absolute/path/to/project
+cd /absolute/path/to/pi-extensions
 printf '%s\n' '{"mode":"search","text":"세션 검색"}' | session-search query
 ```
 
-Pi 어댑터는 등록된 프로젝트의 저장된 세션을 턴 종료 시 인덱싱하고, 과거 맥락이 필요할 때만 `session_query`로 조회합니다. 미등록 작업 위치와 `--no-session`은 자동 저장하지 않습니다. 과거 로그는 `ingest --pi`로 가져옵니다. 소스 체크아웃에서 CLI를 쓸 때는 `npm run build` 후 `node dist/cli.js`를 실행합니다.
+각 루트의 `.session-search.json`은 `{"project":"pi-improvement","scope":"pi-extensions"}`처럼 저장합니다. 두 키는 각각 1~64자의 소문자 ASCII·숫자·내부 하이픈으로 구성합니다. Pi는 미등록 루트에서 새 프로젝트·scope를 선택하거나 기존 마커의 연결을 확인합니다. 마커를 복사하는 것만으로 연결되지는 않습니다. CLI에서 기존 마커를 승인하려면 `project restore [PATH]`를 사용합니다.
+
+Pi와 OMP는 종료된 턴을 해당 scope에 인덱싱합니다. 미등록 위치와 `--no-session`은 자동 저장하지 않고, OMP 하위 에이전트의 독립 로그도 자동 인덱싱하지 않습니다. 두 하네스에서 모델은 `session_query`로 필요한 과거 대화를 찾아봅니다. 기본 검색은 현재 프로젝트 전체이며, 다른 프로젝트는 CLI의 `query --project KEY` 또는 `/session-search-projects KEY ...`로 명시적으로 추가합니다. 슬래시 명령을 인자 없이 다시 실행하면 추가 프로젝트를 해제합니다. 결과의 `ref`에는 출처 `project`와 `scope`가 포함됩니다.
 
 ## 다른 하네스
 
@@ -43,8 +45,24 @@ Pi 어댑터는 등록된 프로젝트의 저장된 세션을 턴 종료 시 인
 
 `ingest`는 전체 세션 스냅샷을 받습니다. 동일한 스냅샷은 재저장하지 않고, 수정 스냅샷은 추가·변경·삭제된 발언만 인덱스에 반영합니다. 원본 파일 삭제를 자동으로 감시하지는 않습니다. 특정 세션을 인덱스에서 비우려면 같은 하네스·세션 ID로 `messages: []`를 전달합니다. `query`는 실행 위치에서 프로젝트를 선택합니다. 검색 결과의 `ref`를 그대로 `{"mode":"around","ref":…,"before":2,"after":2}`에 전달하면 같은 갈래를 읽습니다. 분기점에서는 갈래를 임의 선택하지 않습니다.
 
-상태 기본 위치는 `$XDG_STATE_HOME/session-search` 또는 `~/.local/state/session-search`이며 `SESSION_SEARCH_STATE_DIR`로 바꿀 수 있습니다. 등록한 작업 루트만 사용하며, 프로젝트별 SQLite 파일은 로컬 사용자 전용입니다. CLI를 같은 사용자 권한으로 실행할 수 있는 프로그램에 대한 OS 수준 샌드박스는 아닙니다. 원본 로그는 수정하지 않습니다. 공개 텍스트는 비밀값의 일반적인 형식을 마스킹하지만 모든 비밀을 탐지하는 보장은 없습니다. 내부 추론, 시스템·확장 메시지, 도구 인자·출력은 어댑터에서 제외합니다.
+상태 기본 위치는 `$XDG_STATE_HOME/session-search` 또는 `~/.local/state/session-search`이며 `SESSION_SEARCH_STATE_DIR`로 바꿀 수 있습니다. scope별 SQLite 파일은 `projects/<project>/scopes/<scope>/sessions.sqlite`에 로컬 사용자 전용으로 저장됩니다. 머신을 옮길 때는 마커를 가져가 새 루트에서 연결하고, 쓰기가 없는 상태에서 같은 경로로 scope DB를 복사하세요. 원본 로그를 새로 인덱싱할 때 옛 절대 경로가 남아 있으면 `ingest --scope PROJECT/SCOPE --pi SESSION.jsonl`로 등록된 대상을 직접 지정할 수 있습니다. CLI를 같은 사용자 권한으로 실행할 수 있는 프로그램에 대한 OS 수준 샌드박스는 아닙니다. 원본 로그는 수정하지 않습니다. 공개 텍스트는 비밀값의 일반적인 형식을 마스킹하지만 모든 비밀을 탐지하는 보장은 없습니다. 내부 추론, 시스템·확장 메시지, 도구 인자·출력은 어댑터에서 제외합니다.
 
 ## 기존 설치에서 넘어오기
 
-`session-search project import-legacy /path/to/scope-catalog.json`으로 먼저 매핑을 확인합니다. 기존에 같은 Project에 속한 Scope들은 이제 함께 검색됩니다. 매핑을 확인한 뒤에만 `--apply`를 붙이세요. `.session-search.json`과 로컬 프로젝트 연결을 검증한 뒤 해당 `.pi-memory-scope.json`만 제거합니다. 누락·불일치 마커는 등록하거나 제거하지 않습니다. 이후 검색할 Pi 원본 로그만 따로 가져옵니다. 예전 카탈로그·서버·기억 데이터는 변경하지 않습니다. 자동 주입이나 외부 메모리 폴백은 없습니다.
+기존 `session-search` 프로젝트 등록은 `project import-registered`로, 옛 Pi Memory 카탈로그는 `project import-legacy /path/to/scope-catalog.json`으로 먼저 미리 봅니다. 프로젝트 이름과 루트 이름으로 키를 제안하고, 중복·미확인 항목은 건너뜁니다. 검토한 뒤에만 `--apply`를 붙이세요. Pi Memory의 기존 마커는 새 마커와 로컬 프로젝트 연결을 검증한 경우에만 제거합니다. 이전 형식의 `.session-search.json`이 있으면 백업해 다른 이름으로 옮긴 뒤 등록하세요.
+
+기존 프로젝트 단위 DB는 그대로 남깁니다. Pi와 OMP 로그는 파일을 하나씩 고르지 않고 세션 디렉터리 전체를 대상으로 이관할 수 있습니다.
+
+```sh
+session-search ingest --pi-dir "$HOME/.pi/agent/sessions"
+session-search ingest --pi-dir "$HOME/.pi/agent/sessions" --map mappings.json
+session-search ingest --pi-dir "$HOME/.pi/agent/sessions" --map mappings.json --apply
+session-search ingest --omp-dir "$HOME/.omp/agent/sessions"
+session-search ingest --omp-dir "$HOME/.omp/agent/sessions" --map mappings.json --apply
+```
+
+OMP 일괄 가져오기는 기본 저장소의 메인 `.jsonl`만 읽고, 세션 아티팩트 아래 하위 에이전트·도구 저널은 제외합니다. 개별 메인 로그는 `ingest --omp SESSION.jsonl`로 가져올 수 있습니다. 압축 로그는 먼저 별도 폴더에 해제해야 합니다.
+
+미리보기의 `unmapped`에는 소속을 정해야 할 로그가 원래 `cwd`별로 표시됩니다. `mappings.json`은 `[{"cwd":"/old/checkout","project":"my-project","scope":"old-checkout"}]` 형태입니다. 등록된 연결이 우선이고, 미등록 경로에서 여러 매핑이 일치하면 가장 구체적인 경로를 사용합니다. `pendingRegistration`에 표시된 기존 연결은 `project import-registered --apply`로 먼저 등록합니다.
+
+`--apply`는 매핑과 세션 파일 검증을 통과한 뒤에만 인덱스에 쓰기 시작합니다. 같은 원본은 다시 실행해도 중복 저장하지 않습니다. 이미 인덱싱된 발언을 덮거나 지우게 되는 원본, 읽는 중 바뀐 파일, 쓰기 실패는 결과에 표시합니다. 다른 JSONL 형식은 Pi 세션으로 가져오지 않으며, 원본 로그·예전 DB·카탈로그는 변경하지 않습니다.
