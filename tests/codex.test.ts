@@ -189,7 +189,7 @@ test("Codex Stop and directory imports share an index, excluding subagents and c
   );
 });
 
-test("stdio session_query uses the launch project's Pi and Codex index", {
+test("stdio session_query uses the launch project's OMP and Codex index", {
   timeout: 5000,
 }, async (t) => {
   const { cwd, dir, state, env } = fixture(t);
@@ -197,7 +197,7 @@ test("stdio session_query uses the launch project's Pi and Codex index", {
   mkdirSync(other);
   registerScope(state, { project: "other", scope: "checkout" }, other);
   for (const [harness, root] of [
-    ["pi", cwd],
+    ["omp", cwd],
     ["codex", cwd],
     ["codex", other],
   ] as const) {
@@ -260,7 +260,7 @@ test("stdio session_query uses the launch project's Pi and Codex index", {
   const { hits } = await call({ mode: "search", text: "needle" });
   assert.deepEqual(
     hits.map((hit: { ref: { harness: string } }) => hit.ref.harness).sort(),
-    ["codex", "pi"],
+    ["codex", "omp"],
   );
   assert.equal(
     (await call({ mode: "around", ref: { ...hits[0].ref, project: "other" } }))

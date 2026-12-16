@@ -12,17 +12,20 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { projectPiSession, readPiSnapshot } from "../src/pi-log.ts";
+import {
+  projectOmpSession,
+  readTranscriptSnapshot,
+} from "../src/transcript-log.ts";
 import { registerScope } from "../src/projects.ts";
 import { querySessions } from "../src/sessions.ts";
 import { bulkIngestTranscripts } from "../src/transcript-bulk.ts";
 
-const bulkIngestPi = (
+const bulkIngestOmp = (
   state: string,
   root: string,
   map: string | undefined,
   apply: boolean,
-) => bulkIngestTranscripts("pi", state, root, map, apply);
+) => bulkIngestTranscripts("omp", state, root, map, apply);
 
 const at = "2026-12-10T12:00:00.000Z";
 
@@ -51,7 +54,7 @@ function log(path: string, cwd: string, id: string, text: string) {
   return original;
 }
 
-test("CLI refuses a partial Pi import, then uses the folder map and supports reruns", (t) => {
+test("CLI refuses a partial OMP import, then uses the folder map and supports reruns", (t) => {
   const { state, sessions, dir, current } = fixture(t);
   registerScope(state, { project: "product", scope: "app" }, current);
   const logs = join(sessions, "nested");
@@ -73,7 +76,7 @@ test("CLI refuses a partial Pi import, then uses the folder map and supports rer
       [
         new URL("../dist/cli.js", import.meta.url).pathname,
         "ingest",
-        "--pi-dir",
+        "--omp-dir",
         sessions,
         ...args,
       ],
@@ -141,7 +144,7 @@ test("invalid entries block all writes and a repeated ID is reported rather than
   log(a, current, "good", "기록 정상");
   log(b, current, "bad", "기록 전까지는 정상");
   appendFileSync(b, '{"type":"message"');
-  const invalid = await bulkIngestPi(state, sessions, undefined, true);
+  const invalid = await bulkIngestOmp(state, sessions, undefined, true);
   assert.equal(invalid.status, "blocked");
   assert.deepEqual(
     invalid.issues.map(({ reason }) => reason),
@@ -149,7 +152,7 @@ test("invalid entries block all writes and a repeated ID is reported rather than
   );
   assert.equal(existsSync(join(state, "projects")), false);
   log(b, current, "good", "기록 다른 원본");
-  const duplicate = await bulkIngestPi(state, sessions, undefined, true);
+  const duplicate = await bulkIngestOmp(state, sessions, undefined, true);
   assert.equal(duplicate.status, "blocked");
   assert.deepEqual(
     duplicate.issues.map(({ reason }) => reason),
@@ -164,11 +167,11 @@ test("bulk re-import does not replace or erase already indexed turns", async (t)
   const file = join(sessions, "old.jsonl");
   log(file, current, "existing", "기록 보존");
   assert.equal(
-    (await bulkIngestPi(state, sessions, undefined, true)).indexed,
+    (await bulkIngestOmp(state, sessions, undefined, true)).indexed,
     1,
   );
   log(file, current, "existing", "기록 덮어쓰기");
-  const result = await bulkIngestPi(state, sessions, undefined, true);
+  const result = await bulkIngestOmp(state, sessions, undefined, true);
   assert.equal(result.status, "incomplete");
   assert.deepEqual(
     result.issues.map(({ reason }) => reason),
@@ -185,7 +188,7 @@ test("bulk re-import does not replace or erase already indexed turns", async (t)
   );
 });
 
-test("indexes both branches of a Pi log over 32 MiB without indexing tool output", async (t) => {
+test("indexes both branches of an OMP log over 32 MiB without indexing tool output", async (t) => {
   const { sessions, current, state } = fixture(t);
   registerScope(state, { project: "product", scope: "app" }, current);
   const file = join(sessions, "large.jsonl");
@@ -221,7 +224,7 @@ test("indexes both branches of a Pi log over 32 MiB without indexing tool output
       .map((entry) => JSON.stringify(entry))
       .join("\n"),
   );
-  const snapshot = await readPiSnapshot(file);
+  const snapshot = await readTranscriptSnapshot("omp", file);
   assert.deepEqual(
     snapshot.messages.map(({ id, parentId, text }) => ({ id, parentId, text })),
     [
@@ -235,7 +238,7 @@ test("indexes both branches of a Pi log over 32 MiB without indexing tool output
     [
       new URL("../dist/cli.js", import.meta.url).pathname,
       "ingest",
-      "--pi",
+      "--omp",
       file,
     ],
     {
@@ -261,11 +264,11 @@ test("applies the 32 MiB memory limit to searchable text, not raw session logs",
     message: { role: "user", content: text },
   }));
   assert.equal(
-    projectPiSession(header, entries.slice(0, -1)).messages.length,
+    projectOmpSession(header, entries.slice(0, -1)).messages.length,
     22,
   );
   assert.throws(
-    () => projectPiSession(header, entries),
+    () => projectOmpSession(header, entries),
     /searchable session text exceeds 32 MiB/,
   );
 });

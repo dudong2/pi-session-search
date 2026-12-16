@@ -93,7 +93,7 @@ test("OMP title slot and hidden records do not enter the searchable projection",
     sessionId: "shared-id",
     cwd,
   });
-  assert.equal(await readTranscriptHeader("pi", normal), null);
+  assert.equal(await readTranscriptHeader("codex", normal), null);
   const result = await readTranscriptSnapshot("omp", normal);
   assert.deepEqual(result, await readTranscriptSnapshot("omp", legacy));
   assert.equal(result.harness, "omp");
@@ -107,7 +107,7 @@ test("OMP title slot and hidden records do not enter the searchable projection",
   assert.doesNotMatch(JSON.stringify(result), new RegExp(secret));
 });
 
-test("OMP CLI indexes primary logs only and shares the scope index with Pi", (t) => {
+test("OMP CLI indexes primary logs only and shares the scope index with Codex", (t) => {
   const { cwd, logs, state } = fixture(t);
   registerScope(state, { project: "shared", scope: "src" }, cwd);
   const scoped = join(logs, "encoded-workdir");
@@ -139,7 +139,7 @@ test("OMP CLI indexes primary logs only and shares the scope index with Pi", (t)
   assert.equal(readFileSync(original, "utf8"), bytes);
   ingestSession(state, {
     version: 1,
-    harness: "pi",
+    harness: "codex",
     sessionId: "shared-id",
     cwd,
     messages: [
@@ -148,7 +148,7 @@ test("OMP CLI indexes primary logs only and shares the scope index with Pi", (t)
         parentId: null,
         role: "user",
         at,
-        text: "이전 설계에 대한 Pi 대화",
+        text: "이전 설계에 대한 Codex 대화",
       },
     ],
   });
@@ -156,7 +156,7 @@ test("OMP CLI indexes primary logs only and shares the scope index with Pi", (t)
   assert.ok("hits" in q && q.hits);
   assert.deepEqual(
     new Set(q.hits.map(({ ref }) => ref.harness)),
-    new Set(["pi", "omp"]),
+    new Set(["codex", "omp"]),
   );
   const ompHit = q.hits.find(
     ({ ref }) => ref.harness === "omp" && ref.messageId === "a",
@@ -186,9 +186,10 @@ test("OMP hook remembers startup skips and only indexes settled persistent main 
     .split("\n")
     .map((line) => JSON.parse(line));
   const handlers = new Map<string, (...args: never[]) => unknown>();
-  const definitions = new Map<string, Record<string, unknown>>();
+  type OmpApi = Parameters<typeof omp>[0];
+  const definitions = new Map<string, Parameters<OmpApi["registerTool"]>[0]>();
   const schema = () => ({});
-  const api = {
+  const api: OmpApi = {
     typebox: {
       Type: {
         String: schema,
@@ -202,7 +203,7 @@ test("OMP hook remembers startup skips and only indexes settled persistent main 
     on: (name: string, handler: (...args: never[]) => unknown) =>
       handlers.set(name, handler),
     registerCommand() {},
-    registerTool(tool: Record<string, unknown> & { name: string }) {
+    registerTool(tool) {
       definitions.set(tool.name, tool);
     },
   };
@@ -211,11 +212,16 @@ test("OMP hook remembers startup skips and only indexes settled persistent main 
     | ((event: unknown, ctx: unknown) => void)
     | undefined;
   assert.ok(end);
-  const ctx = (kind: string, session?: string) => ({
+  const ctx = (kind: "main" | "sub", session?: string) => ({
     mode: "rpc",
     hasUI: false,
     agent: { kind },
-    ui: { notify: assert.fail },
+    ui: {
+      confirm: () => assert.fail("unexpected confirmation"),
+      input: () => assert.fail("unexpected input"),
+      select: () => assert.fail("unexpected selection"),
+      notify: assert.fail,
+    },
     sessionManager: {
       getCwd: () => cwd,
       getSessionFile: () => session,
@@ -271,11 +277,34 @@ test("OMP hook remembers startup skips and only indexes settled persistent main 
   end({}, ctx("main", file));
   const result = querySessions(state, cwd, q);
   assert.ok("hits" in result && result.hits);
-  assert.equal(result.hits[0]?.ref.harness, "omp");
-  assert.equal(definitions.get("session_query")?.approval, "read");
-  assert.equal(definitions.get("session_query")?.loadMode, "essential");
-  assert.match(
-    String(definitions.get("session_query")?.description),
-    /Proactively use session_query/,
+  const [hit] = result.hits;
+  assert.ok(hit);
+  const { ref } = hit;
+  assert.equal(ref.harness, "omp");
+  const tool = definitions.get("session_query");
+  assert.ok(tool);
+  assert.equal(tool.approval, "read");
+  assert.equal(tool.loadMode, "essential");
+  assert.match(tool.description, /Proactively use session_query/);
+
+  const args = { text: q.text, limit: 1, ref, before: 1, after: 1 };
+  const execute = async (query: unknown) => {
+    const {
+      content: [message],
+    } = await tool.execute("call", query, undefined, undefined, ctx("main"));
+    assert.ok(message);
+    return JSON.parse(message.text);
+  };
+  assert.deepEqual(
+    await execute({ ...args, mode: "search" }),
+    querySessions(state, cwd, { ...q, limit: 1 }),
+  );
+  assert.deepEqual(
+    await execute({ ...args, mode: "around" }),
+    querySessions(state, cwd, { mode: "around", ref, before: 1, after: 1 }),
+  );
+  await assert.rejects(
+    execute({ ...args, mode: "search", project: "other" }),
+    /without a project override/,
   );
 });

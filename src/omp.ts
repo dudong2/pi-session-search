@@ -7,8 +7,9 @@ import {
 } from "./extension-shared.ts";
 import { indexWarnings } from "./index-warnings.ts";
 import { resolveScope, sameScope, stateDirectory } from "./projects.ts";
+import { object } from "./session-contract.ts";
 import { ingestSession } from "./sessions.ts";
-import { projectTranscript } from "./transcript-log.ts";
+import { projectOmpSession } from "./transcript-log.ts";
 
 // The adapter only relies on OMP 19's documented host surface. Use its injected
 // schema builder so loading the extension does not install another SDK/runtime.
@@ -104,8 +105,7 @@ function indexCompletedOmpSession(
     // OMP does not await notification hooks before print-mode shutdown. At
     // agent_end the local writer has appended the entries; project its native
     // snapshot synchronously rather than starting a background file read.
-    const snapshot = projectTranscript(
-      "omp",
+    const snapshot = projectOmpSession(
       manager.getHeader(),
       manager.getEntries(),
     );
@@ -138,7 +138,13 @@ export default function sessionSearch(omp: OmpApi) {
     loadMode: "essential",
     parameters: parameters(omp.typebox.Type),
     async execute(_id, args, signal, _update, ctx) {
-      return session.query(args, signal, ctx);
+      // OMP tool calls can include optional fields from both modes.
+      const { text, limit, ref, before, after, ...query } = object(args);
+      const input =
+        query.mode === "search"
+          ? { ...query, text, limit }
+          : { ...query, ref, before, after };
+      return session.query(input, signal, ctx);
     },
   });
 }

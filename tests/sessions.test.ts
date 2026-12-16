@@ -15,8 +15,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { importLegacy, importRegistered } from "../src/migration.ts";
-import { projectPiSession, readPiSnapshot } from "../src/pi-log.ts";
+import { importRegistered } from "../src/migration.ts";
+import {
+  projectOmpSession,
+  readTranscriptSnapshot,
+} from "../src/transcript-log.ts";
 import {
   SCOPE_MARKER,
   directoryIdentity,
@@ -43,7 +46,11 @@ function fixture(t: { after: (run: () => void) => void }) {
   return { root, a, b, state: join(root, "state") };
 }
 
-function snapshot(cwd: string, text: string, harness = "pi"): SessionSnapshot {
+function snapshot(
+  cwd: string,
+  text: string,
+  harness = "codex",
+): SessionSnapshot {
   return {
     version: 1,
     harness,
@@ -53,7 +60,7 @@ function snapshot(cwd: string, text: string, harness = "pi"): SessionSnapshot {
   };
 }
 
-function piLog(cwd: string) {
+function ompLog(cwd: string) {
   const header = { type: "session", version: 3, cwd, id: "example-run" };
   const e = (
     id: string,
@@ -71,8 +78,8 @@ function piLog(cwd: string) {
         message: { role: "user", content: "설치 버전을 고정하기로 했어?" },
       }),
       e("old", "u1", "custom_message", {
-        customType: "pi-memory-reference",
-        content: "OLD_HINDSIGHT",
+        customType: "extension-context",
+        content: "HIDDEN_EXTENSION",
       }),
       e("a1", "old", "message", {
         message: {
@@ -195,16 +202,16 @@ test("disabled markers block inherited and existing scope bindings without overw
   });
 });
 
-test("Pi projection stores public text only and preserves correct ancestry", async (t) => {
+test("OMP projection stores public text only and preserves correct ancestry", async (t) => {
   const { root, a, state } = fixture(t);
-  const [header, entries] = piLog(a);
+  const [header, entries] = ompLog(a);
   const file = join(root, "session.jsonl");
   writeFileSync(
     file,
     `${[header, ...entries].map((v) => JSON.stringify(v)).join("\n")}\n`,
   );
-  const projected = await readPiSnapshot(file);
-  assert.deepEqual(projected, projectPiSession(header, entries));
+  const projected = await readTranscriptSnapshot("omp", file);
+  assert.deepEqual(projected, projectOmpSession(header, entries));
   assert.deepEqual(
     projected.messages.map(({ id, parentId }) => [id, parentId]),
     [
@@ -214,7 +221,7 @@ test("Pi projection stores public text only and preserves correct ancestry", asy
       ["fork", "u1"],
     ],
   );
-  assert.doesNotMatch(JSON.stringify(projected), /HIDDEN_|OLD_HINDSIGHT/);
+  assert.doesNotMatch(JSON.stringify(projected), /HIDDEN_/);
   const { project, scope } = registerScope(
     state,
     { project: "one", scope: "a" },
@@ -228,7 +235,7 @@ test("Pi projection stores public text only and preserves correct ancestry", asy
       ref: {
         project,
         scope,
-        harness: "pi",
+        harness: "omp",
         sessionId: "example-run",
         messageId,
       },
@@ -250,7 +257,7 @@ test("Pi projection stores public text only and preserves correct ancestry", asy
   try {
     assert.doesNotMatch(
       JSON.stringify(db.prepare("SELECT body FROM messages").all()),
-      /HIDDEN_|OLD_HINDSIGHT/,
+      /HIDDEN_/,
     );
   } finally {
     db.close();
@@ -281,7 +288,7 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   assert.equal(find("npm").length, 1);
   const match = find("rev.2").at(0);
   assert.ok(match);
-  assert.equal(match.ref.harness, "pi");
+  assert.equal(match.ref.harness, "codex");
   assert.match(match.excerpt, /REDACTED/);
   assert.doesNotMatch(match.excerpt, /synthetic_secret_for_test/);
   assert.equal(
@@ -395,118 +402,7 @@ test("import-registered migrates verified roots but leaves the old index intact"
   assert.ok(readFileSync(path));
 });
 
-test("legacy apply removes only verified markers after writing readable keys", (t) => {
-  const { a, b, root, state } = fixture(t);
-  const path = join(root, "legacy.json");
-  const good = join(a, ".pi-memory-scope.json");
-  const stale = join(b, ".pi-memory-scope.json");
-  const unrelated = join(b, "unrelated.json");
-  const marker = JSON.stringify({
-    version: 2,
-    projectId: "project_keep",
-    scopeId: "scope_a",
-  });
-  writeFileSync(good, marker);
-  writeFileSync(stale, marker);
-  const unrelatedData = JSON.stringify({
-    ...JSON.parse(marker),
-    scopeId: "scope_c",
-  });
-  writeFileSync(unrelated, unrelatedData);
-  const original = JSON.stringify({
-    projects: {
-      project_keep: {
-        projectId: "project_keep",
-        name: "Keep",
-        aliases: ["previous"],
-      },
-    },
-    scopes: {
-      scope_a: {
-        scopeId: "scope_a",
-        projectId: "project_keep",
-        markerPath: good,
-      },
-      scope_b: {
-        scopeId: "scope_b",
-        projectId: "project_keep",
-        markerPath: stale,
-      },
-      scope_c: {
-        scopeId: "scope_c",
-        projectId: "project_keep",
-        markerPath: unrelated,
-      },
-    },
-  });
-  writeFileSync(path, original);
-  const result = importLegacy(state, path, false);
-  assert.deepEqual(result.bindings, [
-    { project: "keep", scope: "a", root: realpathSync(a) },
-  ]);
-  assert.equal(result.skipped.length, 2);
-  assert.deepEqual(result.removed, []);
-  assert.equal(readFileSync(good, "utf8"), marker);
-  assert.equal(resolveScope(a, state), null);
-  const migrated = join(a, ".session-search.json");
-  assert.throws(() => readFileSync(migrated), { code: "ENOENT" });
-  const canonicalSource = realpathSync(good);
-  assert.deepEqual(importLegacy(state, path, true).removed, [canonicalSource]);
-  assert.deepEqual(JSON.parse(readFileSync(migrated, "utf8")), {
-    project: "keep",
-    scope: "a",
-  });
-  assert.throws(() => readFileSync(join(b, SCOPE_MARKER)), { code: "ENOENT" });
-  assert.deepEqual(resolveScope(a, state), {
-    project: "keep",
-    scope: "a",
-    root: realpathSync(a),
-  });
-  assert.equal(resolveScope(b, state), null);
-  assert.equal(readFileSync(path, "utf8"), original);
-  assert.throws(() => readFileSync(good), { code: "ENOENT" });
-  assert.equal(readFileSync(stale, "utf8"), marker);
-  assert.equal(readFileSync(unrelated, "utf8"), unrelatedData);
-  assert.deepEqual(importLegacy(state, path, true).removed, []);
-  assert.equal(resolveScope(a, state)?.project, "keep");
-});
-
-test("a conflicting marker rolls back the whole legacy apply", (t) => {
-  const { a, b, root, state } = fixture(t);
-  const id = "project_legacy";
-  const scopes = Object.fromEntries(
-    [a, b].map((folder, i) => {
-      const scopeId = `scope_${i}`;
-      const markerPath = join(folder, ".pi-memory-scope.json");
-      const scope = { projectId: id, scopeId };
-      writeFileSync(markerPath, JSON.stringify({ version: 2, ...scope }));
-      return [scopeId, { ...scope, markerPath }];
-    }),
-  );
-  const catalog = join(root, "legacy.json");
-  writeFileSync(
-    catalog,
-    JSON.stringify({
-      projects: { [id]: { projectId: id, name: "legacy", aliases: [] } },
-      scopes,
-    }),
-  );
-  const conflict = JSON.stringify({ project: "legacy", scope: "other" });
-  writeFileSync(join(b, SCOPE_MARKER), conflict);
-  assert.throws(() => importLegacy(state, catalog, true), /does not match/);
-  assert.deepEqual(listProjects(state), []);
-  assert.throws(() => readFileSync(join(a, SCOPE_MARKER)), { code: "ENOENT" });
-  assert.equal(readFileSync(join(b, SCOPE_MARKER), "utf8"), conflict);
-  for (const [scopeId, { markerPath }] of Object.entries(scopes)) {
-    assert.deepEqual(JSON.parse(readFileSync(markerPath, "utf8")), {
-      version: 2,
-      projectId: id,
-      scopeId,
-    });
-  }
-});
-
-test("CLI imports Pi and a non-Pi envelope from different roots of one project", (t) => {
+test("CLI imports an OMP log and a Codex snapshot from different roots of one project", (t) => {
   const { root, a, b, state } = fixture(t);
   const run = (args: string[], input?: unknown) => {
     const result = spawnSync(
@@ -524,16 +420,16 @@ test("CLI imports Pi and a non-Pi envelope from different roots of one project",
   };
   run(["project", "add", "test-project", "a"]);
   run(["project", "add", "test-project", "b", b]);
-  const [header, entries] = piLog("/old-machine/deleted-checkout");
+  const [header, entries] = ompLog("/old-machine/deleted-checkout");
   const file = join(root, "history.jsonl");
   writeFileSync(
     file,
     [header, ...entries].map((e) => JSON.stringify(e)).join("\n"),
   );
-  run(["ingest", "--pi", file, "--scope", "test-project/a"]);
+  run(["ingest", "--omp", file, "--scope", "test-project/a"]);
   run(
     ["ingest"],
-    snapshot(b, "설치 기록은 다른 하네스에도 있습니다.", "non-pi-test"),
+    snapshot(b, "설치 기록은 다른 하네스에도 있습니다.", "codex"),
   );
   const other = join(root, "elsewhere");
   mkdirSync(other);
@@ -542,12 +438,9 @@ test("CLI imports Pi and a non-Pi envelope from different roots of one project",
   const q = { mode: "search", text: "설치" };
   const harnesses = (result: { hits: { ref: { harness: string } }[] }) =>
     new Set(result.hits.map(({ ref }) => ref.harness));
-  assert.deepEqual(
-    harnesses(run(["query"], q)),
-    new Set(["pi", "non-pi-test"]),
-  );
+  assert.deepEqual(harnesses(run(["query"], q)), new Set(["omp", "codex"]));
   assert.deepEqual(
     harnesses(run(["query", "--project", "other-project"], q)),
-    new Set(["pi", "non-pi-test", "external"]),
+    new Set(["omp", "codex", "external"]),
   );
 });
