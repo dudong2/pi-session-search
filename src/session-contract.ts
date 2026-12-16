@@ -18,7 +18,6 @@ export type SessionSnapshot = {
 // Indexing materializes the searchable snapshot in memory, independently of raw log size.
 export const MAX_SNAPSHOT_TEXT_BYTES = 32 * 1024 * 1024;
 export const MAX_SNAPSHOT_MESSAGES = 50_000;
-const MAX_MESSAGE_TEXT = 512 * 1024;
 
 export function object(value: unknown): RecordValue {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -56,8 +55,6 @@ export function parseSnapshot(input: unknown): SessionSnapshot {
     const id = identifier(m.id);
     const parentId = m.parentId === null ? null : identifier(m.parentId);
     if (typeof m.text !== "string") throw new Error("invalid session text");
-    if (m.text.length > MAX_MESSAGE_TEXT)
-      throw new Error("searchable message exceeds 524288 UTF-16 code units");
     size += Buffer.byteLength(m.text);
     if (size > MAX_SNAPSHOT_TEXT_BYTES)
       throw new Error("searchable session text exceeds 32 MiB");

@@ -202,6 +202,18 @@ test("disabled markers block inherited and existing scope bindings without overw
   });
 });
 
+test("indexes the end of a message longer than 512 KiB", (t) => {
+  const { a, state } = fixture(t);
+  registerScope(state, { project: "one", scope: "a" }, a);
+  const tail = "text past the old limit";
+  ingestSession(state, snapshot(a, `${".".repeat(512 * 1024)}\n${tail}`));
+  const result = querySessions(state, a, { mode: "search", text: tail });
+  assert.equal(
+    result.status === "ok" && result.hits?.[0]?.ref.messageId,
+    "u1",
+  );
+});
+
 test("OMP projection stores public text only and preserves correct ancestry", async (t) => {
   const { root, a, state } = fixture(t);
   const [header, entries] = ompLog(a);
