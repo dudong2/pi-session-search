@@ -54,7 +54,13 @@ function log(path: string, cwd: string, id: string, text: string) {
   return original;
 }
 
-test("CLI refuses a partial OMP import, then uses the folder map and supports reruns", (t) => {
+for (const harness of ["omp", "pi"] as const) {
+  test(`CLI refuses a partial ${harness} import, then uses the folder map and supports reruns`, (t) => {
+    verifyMappedImport(t, harness);
+  });
+}
+
+function verifyMappedImport(t: TestContext, harness: "omp" | "pi") {
   const { state, sessions, dir, current } = fixture(t);
   registerScope(state, { project: "product", scope: "app" }, current);
   const logs = join(sessions, "nested");
@@ -76,7 +82,7 @@ test("CLI refuses a partial OMP import, then uses the folder map and supports re
       [
         new URL("../dist/cli.js", import.meta.url).pathname,
         "ingest",
-        "--omp-dir",
+        `--${harness}-dir`,
         sessions,
         ...args,
       ],
@@ -128,13 +134,14 @@ test("CLI refuses a partial OMP import, then uses the folder map and supports re
     hits.hits.map((hit) => hit.ref.scope),
     ["app", "old-app"],
   );
+  assert.ok(hits.hits.every(({ ref }) => ref.harness === harness));
   const expanded = querySessions(state, current, q, ["other"]);
   assert.ok("hits" in expanded && expanded.hits);
   assert.equal(expanded.hits.length, 3);
   const again = cli("--apply", "--map", map);
   assert.equal(again.exit, 0);
   assert.equal(again.out.unchanged, 3);
-});
+}
 
 test("invalid entries block all writes and a repeated ID is reported rather than overwritten", async (t) => {
   const { state, sessions, current } = fixture(t);

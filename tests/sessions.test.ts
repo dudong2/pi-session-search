@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { importRegistered } from "../src/migration.ts";
+import { importLegacy, importRegistered } from "../src/migration.ts";
 import {
   projectOmpSession,
   readTranscriptSnapshot,
@@ -208,10 +208,7 @@ test("indexes the end of a message longer than 512 KiB", (t) => {
   const tail = "text past the old limit";
   ingestSession(state, snapshot(a, `${".".repeat(512 * 1024)}\n${tail}`));
   const result = querySessions(state, a, { mode: "search", text: tail });
-  assert.equal(
-    result.status === "ok" && result.hits?.[0]?.ref.messageId,
-    "u1",
-  );
+  assert.equal(result.status === "ok" && result.hits?.[0]?.ref.messageId, "u1");
 });
 
 test("OMP projection stores public text only and preserves correct ancestry", async (t) => {
@@ -414,7 +411,118 @@ test("import-registered migrates verified roots but leaves the old index intact"
   assert.ok(readFileSync(path));
 });
 
-test("CLI imports an OMP log and a Codex snapshot from different roots of one project", (t) => {
+test("legacy apply removes only verified markers after writing readable keys", (t) => {
+  const { a, b, root, state } = fixture(t);
+  const path = join(root, "legacy.json");
+  const good = join(a, ".pi-memory-scope.json");
+  const stale = join(b, ".pi-memory-scope.json");
+  const unrelated = join(b, "unrelated.json");
+  const marker = JSON.stringify({
+    version: 2,
+    projectId: "project_keep",
+    scopeId: "scope_a",
+  });
+  writeFileSync(good, marker);
+  writeFileSync(stale, marker);
+  const unrelatedData = JSON.stringify({
+    ...JSON.parse(marker),
+    scopeId: "scope_c",
+  });
+  writeFileSync(unrelated, unrelatedData);
+  const original = JSON.stringify({
+    projects: {
+      project_keep: {
+        projectId: "project_keep",
+        name: "Keep",
+        aliases: ["previous"],
+      },
+    },
+    scopes: {
+      scope_a: {
+        scopeId: "scope_a",
+        projectId: "project_keep",
+        markerPath: good,
+      },
+      scope_b: {
+        scopeId: "scope_b",
+        projectId: "project_keep",
+        markerPath: stale,
+      },
+      scope_c: {
+        scopeId: "scope_c",
+        projectId: "project_keep",
+        markerPath: unrelated,
+      },
+    },
+  });
+  writeFileSync(path, original);
+  const result = importLegacy(state, path, false);
+  assert.deepEqual(result.bindings, [
+    { project: "keep", scope: "a", root: realpathSync(a) },
+  ]);
+  assert.equal(result.skipped.length, 2);
+  assert.deepEqual(result.removed, []);
+  assert.equal(readFileSync(good, "utf8"), marker);
+  assert.equal(resolveScope(a, state), null);
+  const migrated = join(a, ".session-search.json");
+  assert.throws(() => readFileSync(migrated), { code: "ENOENT" });
+  const canonicalSource = realpathSync(good);
+  assert.deepEqual(importLegacy(state, path, true).removed, [canonicalSource]);
+  assert.deepEqual(JSON.parse(readFileSync(migrated, "utf8")), {
+    project: "keep",
+    scope: "a",
+  });
+  assert.throws(() => readFileSync(join(b, SCOPE_MARKER)), { code: "ENOENT" });
+  assert.deepEqual(resolveScope(a, state), {
+    project: "keep",
+    scope: "a",
+    root: realpathSync(a),
+  });
+  assert.equal(resolveScope(b, state), null);
+  assert.equal(readFileSync(path, "utf8"), original);
+  assert.throws(() => readFileSync(good), { code: "ENOENT" });
+  assert.equal(readFileSync(stale, "utf8"), marker);
+  assert.equal(readFileSync(unrelated, "utf8"), unrelatedData);
+  assert.deepEqual(importLegacy(state, path, true).removed, []);
+  assert.equal(resolveScope(a, state)?.project, "keep");
+});
+
+test("a conflicting marker rolls back the whole legacy apply", (t) => {
+  const { a, b, root, state } = fixture(t);
+  const id = "project_legacy";
+  const scopes = Object.fromEntries(
+    [a, b].map((folder, i) => {
+      const scopeId = `scope_${i}`;
+      const markerPath = join(folder, ".pi-memory-scope.json");
+      const scope = { projectId: id, scopeId };
+      writeFileSync(markerPath, JSON.stringify({ version: 2, ...scope }));
+      return [scopeId, { ...scope, markerPath }];
+    }),
+  );
+  const catalog = join(root, "legacy.json");
+  writeFileSync(
+    catalog,
+    JSON.stringify({
+      projects: { [id]: { projectId: id, name: "legacy", aliases: [] } },
+      scopes,
+    }),
+  );
+  const conflict = JSON.stringify({ project: "legacy", scope: "other" });
+  writeFileSync(join(b, SCOPE_MARKER), conflict);
+  assert.throws(() => importLegacy(state, catalog, true), /does not match/);
+  assert.deepEqual(listProjects(state), []);
+  assert.throws(() => readFileSync(join(a, SCOPE_MARKER)), { code: "ENOENT" });
+  assert.equal(readFileSync(join(b, SCOPE_MARKER), "utf8"), conflict);
+  for (const [scopeId, { markerPath }] of Object.entries(scopes)) {
+    assert.deepEqual(JSON.parse(readFileSync(markerPath, "utf8")), {
+      version: 2,
+      projectId: id,
+      scopeId,
+    });
+  }
+});
+
+test("CLI searches Pi, OMP, and Codex sessions across roots of one project", (t) => {
   const { root, a, b, state } = fixture(t);
   const run = (args: string[], input?: unknown) => {
     const result = spawnSync(
@@ -439,6 +547,7 @@ test("CLI imports an OMP log and a Codex snapshot from different roots of one pr
     [header, ...entries].map((e) => JSON.stringify(e)).join("\n"),
   );
   run(["ingest", "--omp", file, "--scope", "test-project/a"]);
+  run(["ingest", "--pi", file, "--scope", "test-project/a"]);
   run(
     ["ingest"],
     snapshot(b, "설치 기록은 다른 하네스에도 있습니다.", "codex"),
@@ -450,9 +559,12 @@ test("CLI imports an OMP log and a Codex snapshot from different roots of one pr
   const q = { mode: "search", text: "설치" };
   const harnesses = (result: { hits: { ref: { harness: string } }[] }) =>
     new Set(result.hits.map(({ ref }) => ref.harness));
-  assert.deepEqual(harnesses(run(["query"], q)), new Set(["omp", "codex"]));
+  assert.deepEqual(
+    harnesses(run(["query"], q)),
+    new Set(["pi", "omp", "codex"]),
+  );
   assert.deepEqual(
     harnesses(run(["query", "--project", "other-project"], q)),
-    new Set(["omp", "codex", "external"]),
+    new Set(["pi", "omp", "codex", "external"]),
   );
 });

@@ -12,5 +12,5 @@
     "noUncheckedIndexedAccess": true,
     "types": ["node"]
   },
-  "include": ["omp.ts", "src/**/*.ts", "tests/**/*.ts"]
+  "include": ["index.ts", "omp.ts", "src/**/*.ts", "tests/**/*.ts"]
 }

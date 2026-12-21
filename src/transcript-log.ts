@@ -16,10 +16,11 @@ const MAX_HEADER = 64 * 1024;
 const MAX_ENTRIES = 500_000;
 const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
-export type TranscriptHarness = "omp" | "codex";
+export type TranscriptHarness = "pi" | "omp" | "codex";
 export type TranscriptHeader = { sessionId: string; cwd: string };
+type PiStyleHarness = Exclude<TranscriptHarness, "codex">;
 
-function ompHeader(value: unknown): TranscriptHeader | null {
+function piStyleHeader(value: unknown): TranscriptHeader | null {
   const h = object(value);
   if (h.type !== "session") return null;
   if (h.version !== 2 && h.version !== 3)
@@ -44,7 +45,7 @@ function visibleText(content: unknown): string {
     .join("\n");
 }
 
-function ompProjection(head: TranscriptHeader) {
+function piStyleProjection(harness: PiStyleHarness, head: TranscriptHeader) {
   const visible = new Map<string, string | null>();
   const messages: unknown[] = [];
   let entryCount = 0;
@@ -66,7 +67,9 @@ function ompProjection(head: TranscriptHeader) {
         // OMP can use the user role for tool feedback or generated input as well.
         const visibleUser =
           m.role === "user" &&
-          (m.attribution === undefined || m.attribution === "user");
+          (harness === "pi" ||
+            m.attribution === undefined ||
+            m.attribution === "user");
         if (visibleUser || m.role === "assistant") {
           const text = visibleText(m.content);
           if (text.trim()) {
@@ -91,7 +94,7 @@ function ompProjection(head: TranscriptHeader) {
       visible.set(id, retained ? id : parentId);
     },
     finish() {
-      return parseSnapshot({ version: 1, harness: "omp", ...head, messages });
+      return parseSnapshot({ version: 1, harness, ...head, messages });
     },
   };
 }
@@ -100,9 +103,9 @@ export function projectOmpSession(
   value: unknown,
   entries: readonly unknown[],
 ): SessionSnapshot {
-  const head = ompHeader(value);
+  const head = piStyleHeader(value);
   if (!head) throw new Error("unsupported session format");
-  const project = ompProjection(head);
+  const project = piStyleProjection("omp", head);
   for (const entry of entries) project.add(entry);
   return project.finish();
 }
@@ -168,8 +171,8 @@ async function readHeader(
     const head = codexHeader(value);
     return head && { head, project: () => codexProjection(head) };
   }
-  const head = ompHeader(value);
-  return head && { head, project: () => ompProjection(head) };
+  const head = piStyleHeader(value);
+  return head && { head, project: () => piStyleProjection(harness, head) };
 }
 
 export async function readTranscriptHeader(

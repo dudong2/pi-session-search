@@ -1,25 +1,39 @@
-import { lstatSync } from "node:fs";
-import { basename, join, parse } from "node:path";
+import {
+  type BigIntStats,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, parse } from "node:path";
 import {
   type ScopeBinding,
   directory,
   directoryIdentity,
   key,
   openDatabase,
+  readMarker,
+  readScopeMarker,
   registerScopes,
+  resolveScope,
+  sameScope,
   suggestedKey,
 } from "./projects.ts";
+import { identifier, object } from "./session-contract.ts";
 
+const legacyMarker = ".pi-memory-scope.json";
 type Source = {
   binding: ScopeBinding;
   oldProject: string;
   identity: string;
+  legacy?: BigIntStats;
 };
 type Plan = {
   bindings: ScopeBinding[];
   skipped: { root: string; reason: string }[];
   legacyIndexes: string[];
 };
+type LegacyPlan = Plan & { removed: string[] };
 
 function result(): Plan {
   return { bindings: [], skipped: [], legacyIndexes: [] };
@@ -69,6 +83,139 @@ function selectDistinct(sources: Source[], plan: Plan) {
   return selected;
 }
 
+function unchangedSource(source: Source) {
+  const { root } = source.binding;
+  if (directoryIdentity(root) !== source.identity) return false;
+  const before = source.legacy;
+  if (!before) return true;
+  const after = lstatSync(join(root, legacyMarker), {
+    bigint: true,
+    throwIfNoEntry: false,
+  });
+  return (
+    !!after &&
+    after.isFile() &&
+    before.dev === after.dev &&
+    before.ino === after.ino &&
+    before.size === after.size &&
+    before.mtimeNs === after.mtimeNs &&
+    before.ctimeNs === after.ctimeNs
+  );
+}
+
+function registerPlan(
+  state: string,
+  plan: Plan,
+  selected: Map<string, Source>,
+) {
+  registerScopes(state, plan.bindings, ({ root }) => {
+    const source = selected.get(root);
+    if (!source || !unchangedSource(source))
+      throw new Error("source changed; retry the preview");
+  });
+}
+
+function removeLegacyMarkers(
+  plan: LegacyPlan,
+  state: string,
+  selected: Map<string, Source>,
+) {
+  for (const source of selected.values()) {
+    if (!source.legacy) continue;
+    const { root } = source.binding;
+    try {
+      const committed = resolveScope(root, state);
+      const marker = readScopeMarker(root);
+      if (
+        committed?.root !== root ||
+        !sameScope(committed, source.binding) ||
+        !marker ||
+        "disabled" in marker ||
+        !sameScope(marker, source.binding)
+      ) {
+        plan.skipped.push({ root, reason: "migration-verification-failed" });
+        continue;
+      }
+      if (!unchangedSource(source)) {
+        plan.skipped.push({ root, reason: "legacy-marker-changed" });
+        continue;
+      }
+      const path = join(root, legacyMarker);
+      unlinkSync(path);
+      plan.removed.push(path);
+    } catch {
+      plan.skipped.push({ root, reason: "legacy-marker-cleanup-failed" });
+    }
+  }
+}
+
+export function importLegacy(
+  state: string,
+  path: string,
+  apply: boolean,
+): LegacyPlan {
+  const catalogPath = realpathSync(path);
+  const data = object(JSON.parse(readFileSync(catalogPath, "utf8")));
+  const names = new Map(
+    Object.entries(object(data.projects)).map(([id, value]) => {
+      const entry = object(value);
+      if (entry.projectId !== id || typeof entry.name !== "string")
+        throw new Error("invalid legacy project");
+      return [id, entry.name];
+    }),
+  );
+  const plan: LegacyPlan = { ...result(), removed: [] };
+  const sources: Source[] = [];
+  for (const [scopeId, value] of Object.entries(object(data.scopes))) {
+    const entry = object(value);
+    const path = typeof entry.markerPath === "string" ? entry.markerPath : "";
+    const oldProject =
+      typeof entry.projectId === "string" ? entry.projectId : "";
+    const name = names.get(oldProject);
+    if (
+      entry.scopeId !== scopeId ||
+      !name ||
+      !isAbsolute(path) ||
+      basename(path) !== legacyMarker
+    ) {
+      plan.skipped.push({ root: path, reason: "invalid-binding" });
+      continue;
+    }
+    try {
+      identifier(scopeId);
+      const root = directory(dirname(path));
+      const markerPath = join(root, legacyMarker);
+      if (markerPath === catalogPath)
+        throw new Error("the catalog is not a source marker");
+      const identity = directoryIdentity(root);
+      const found = readMarker(markerPath, 16 * 1024);
+      if (
+        found?.marker.version !== 2 ||
+        found.marker.projectId !== oldProject ||
+        found.marker.scopeId !== scopeId
+      )
+        throw new Error("invalid legacy marker");
+      sources.push({
+        binding: plannedBinding(root, name),
+        oldProject,
+        identity,
+        legacy: found.stat,
+      });
+    } catch {
+      plan.skipped.push({
+        root: dirname(path),
+        reason: "unverified-marker-or-key",
+      });
+    }
+  }
+  const selected = selectDistinct(sources, plan);
+  if (apply) {
+    registerPlan(state, plan, selected);
+    removeLegacyMarkers(plan, state, selected);
+  }
+  return plan;
+}
+
 export function importRegistered(state: string, apply: boolean): Plan {
   const plan = result();
   const db = openDatabase(join(state, "projects.sqlite"), false);
@@ -116,11 +263,6 @@ export function importRegistered(state: string, apply: boolean): Plan {
     db.close();
   }
   const selected = selectDistinct(sources, plan);
-  if (apply) {
-    registerScopes(state, plan.bindings, ({ root }) => {
-      if (directoryIdentity(root) !== selected.get(root)?.identity)
-        throw new Error("source changed; retry the preview");
-    });
-  }
+  if (apply) registerPlan(state, plan, selected);
   return plan;
 }

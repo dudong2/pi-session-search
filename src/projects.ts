@@ -174,8 +174,7 @@ export function suggestedProjectRoot(cwd: string): string {
   }
 }
 
-function readMarker(path: string) {
-  const maxBytes = 4096;
+export function readMarker(path: string, maxBytes: number) {
   let fd: number;
   try {
     if (lstatSync(path).isSymbolicLink())
@@ -201,7 +200,10 @@ function readMarker(path: string) {
     }
     if (length > maxBytes) throw new Error("invalid project marker");
     try {
-      return object(JSON.parse(bytes.toString("utf8", 0, length)));
+      return {
+        marker: object(JSON.parse(bytes.toString("utf8", 0, length))),
+        stat,
+      };
     } catch {
       throw new Error(`invalid ${parse(path).base}`);
     }
@@ -211,8 +213,9 @@ function readMarker(path: string) {
 }
 
 export function readScopeMarker(root: string): ScopeMarker | null {
-  const marker = readMarker(join(root, SCOPE_MARKER));
-  if (!marker) return null;
+  const found = readMarker(join(root, SCOPE_MARKER), 4096);
+  if (!found) return null;
+  const { marker } = found;
   if (Object.hasOwn(marker, "disabled")) {
     if (marker.disabled === true && Object.keys(marker).length === 1)
       return { disabled: true };

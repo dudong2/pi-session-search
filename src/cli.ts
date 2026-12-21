@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import { stdin } from "node:process";
-import { importRegistered } from "./migration.ts";
+import { importLegacy, importRegistered } from "./migration.ts";
 import {
   type Scope,
   key,
@@ -19,9 +19,9 @@ import {
   readTranscriptSnapshot,
 } from "./transcript-log.ts";
 
-const help = `session-search ingest [--omp SESSION.jsonl | --codex ROLLOUT.jsonl] [--scope PROJECT/SCOPE]
+const help = `session-search ingest [--pi SESSION.jsonl | --omp SESSION.jsonl | --codex ROLLOUT.jsonl] [--scope PROJECT/SCOPE]
   Reads a v1 snapshot on stdin without a transcript flag. --scope targets a previously registered scope.
-session-search ingest (--omp-dir | --codex-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
+session-search ingest (--pi-dir | --omp-dir | --codex-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
   Preview by default. --apply requires every selected session to be mapped and readable.
   OMP directory imports read main sessions, not nested subagents or tool journals.
 session-search codex-stop                  # Codex Stop hook JSON on stdin
@@ -31,7 +31,9 @@ session-search project list
 session-search project add PROJECT SCOPE [PATH]
 session-search project restore [PATH]     # explicitly trust a portable .session-search.json
 session-search project import-registered [--apply]
-  Previews by default. --apply registers roots without moving indexes or importing logs.`;
+session-search project import-legacy CATALOG.json [--apply]
+  Both preview by default. --apply registers roots without moving indexes or importing logs.
+  Legacy --apply also removes verified .pi-memory-scope.json files.`;
 
 const MAX_STDIN_BYTES = 32 * 1024 * 1024;
 
@@ -81,7 +83,7 @@ async function ingestDirectory(
   return report;
 }
 
-const transcriptHarnesses = ["omp", "codex"] as const;
+const transcriptHarnesses = ["pi", "omp", "codex"] as const;
 
 async function ingest(state: string, args: string[]) {
   const bulk = transcriptHarnesses.find((h) => args[0] === `--${h}-dir`);
@@ -152,6 +154,12 @@ async function run(args: string[]) {
       (args.length === 2 || (args.length === 3 && value === "--apply"))
     )
       return importRegistered(state, value === "--apply");
+    if (
+      action === "import-legacy" &&
+      value &&
+      (args.length === 3 || (args.length === 4 && extra === "--apply"))
+    )
+      return importLegacy(state, value, extra === "--apply");
   }
   return usage();
 }
