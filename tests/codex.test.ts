@@ -258,6 +258,13 @@ test("stdio session_query uses the launch project's OMP and Codex index", {
     tools.map((tool: { name: string }) => tool.name),
     ["session_query"],
   );
+  const { properties, required } = tools[0].inputSchema;
+  assert.deepEqual(required, ["mode"]);
+  assert.deepEqual(properties.mode.enum, ["search", "around"]);
+  assert.equal(properties.text.maxLength, 300);
+  assert.equal(properties.limit.maximum, 20);
+  assert.equal(properties.before.maximum, 6);
+  assert.equal(properties.ref.properties.messageId.maxLength, 160);
   async function call(args: object) {
     const result = await request("tools/call", {
       name: "session_query",

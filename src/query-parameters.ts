@@ -12,31 +12,37 @@ export type QuerySchemaBuilder<Schema> = {
   Optional(schema: Schema): Schema;
 };
 
-export function queryParameters<Schema>(
-  type: QuerySchemaBuilder<Schema>,
-): Schema {
+export function queryFields<Schema>(
+  type: Pick<
+    QuerySchemaBuilder<Schema>,
+    "String" | "Integer" | "Object" | "Optional"
+  >,
+  mode: Schema,
+) {
   const id = type.String({ minLength: 1, maxLength: MAX_IDENTIFIER_LENGTH });
   const context = type.Optional(
     type.Integer({ minimum: 0, maximum: QUERY.maxContext }),
   );
-  return type.Object(
-    {
-      mode: type.Union([type.Literal("search"), type.Literal("around")]),
-      text: type.Optional(
-        type.String({ minLength: 1, maxLength: QUERY.maxTextLength }),
+  return {
+    mode,
+    text: type.Optional(
+      type.String({ minLength: 1, maxLength: QUERY.maxTextLength }),
+    ),
+    limit: type.Optional(type.Integer({ minimum: 1, maximum: QUERY.maxHits })),
+    ref: type.Optional(
+      type.Object(
+        { project: id, scope: id, harness: id, sessionId: id, messageId: id },
+        { additionalProperties: false },
       ),
-      limit: type.Optional(
-        type.Integer({ minimum: 1, maximum: QUERY.maxHits }),
-      ),
-      ref: type.Optional(
-        type.Object(
-          { project: id, scope: id, harness: id, sessionId: id, messageId: id },
-          { additionalProperties: false },
-        ),
-      ),
-      before: context,
-      after: context,
-    },
-    { additionalProperties: false },
-  );
+    ),
+    before: context,
+    after: context,
+  };
+}
+
+export function queryParameters<Schema>(
+  type: QuerySchemaBuilder<Schema>,
+): Schema {
+  const mode = type.Union(QUERY.modes.map((value) => type.Literal(value)));
+  return type.Object(queryFields(type, mode), { additionalProperties: false });
 }

@@ -29,6 +29,7 @@ export const MCP = {
 } as const;
 
 export const QUERY = {
+  modes: ["search", "around"],
   maxTextLength: 300,
   defaultHits: 8,
   maxHits: 20,

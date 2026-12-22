@@ -14,26 +14,24 @@ import {
   SNAPSHOT,
 } from "./constants.ts";
 import { allocateScope, listProjects } from "./projects.ts";
+import { queryFields } from "./query-parameters.ts";
 import { parseIndexSnapshot } from "./session-contract.ts";
 import { indexScopeSnapshot, queryProject } from "./sessions.ts";
 import { searchWorkspace } from "./shared-index.ts";
 
-const query = z.strictObject({
-  mode: z.enum(["search", "around"]),
-  text: z.string().min(1).max(QUERY.maxTextLength).optional(),
-  limit: z.number().int().min(1).max(QUERY.maxHits).optional(),
-  ref: z
-    .strictObject({
-      project: z.string(),
-      scope: z.string(),
-      harness: z.string(),
-      sessionId: z.string(),
-      messageId: z.string(),
-    })
-    .optional(),
-  before: z.number().int().min(0).max(QUERY.maxContext).optional(),
-  after: z.number().int().min(0).max(QUERY.maxContext).optional(),
-});
+const query = z.strictObject(
+  queryFields<z.ZodType>(
+    {
+      String: ({ minLength, maxLength }) =>
+        z.string().min(minLength).max(maxLength),
+      Integer: ({ minimum, maximum }) =>
+        z.number().int().min(minimum).max(maximum),
+      Object: (fields) => z.strictObject(fields),
+      Optional: (schema) => schema.optional(),
+    },
+    z.enum(QUERY.modes),
+  ),
+);
 const projectKey = z.string().max(PROJECT.maxKeyLength);
 const selection = z.strictObject({ project: projectKey, scope: projectKey });
 const snapshot = z.strictObject({
