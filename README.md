@@ -15,7 +15,7 @@ node dist/cli.js setup
 
 ### 수동 설치
 
-Pi에서는 `pi install git:github.com/dudong2/session-search`로 설치합니다. 로컬 체크아웃을 바로 사용하려면 `pi -e /absolute/path/to/session-search/index.ts`로 로드합니다.
+Pi에서는 `pi install git:github.com/dudong2/session-search`로 설치합니다. 로컬 체크아웃을 바로 사용하려면 `pi -e /absolute/path/to/session-search/session-search.ts`로 로드합니다.
 
 OMP에서는 태그를 체크아웃한 뒤 `omp -e /absolute/path/to/session-search/omp.ts`로 로드합니다. 기본으로 로드하려면 `~/.omp/agent/extensions/`에 해당 파일의 심볼릭 링크를 둡니다. CLI를 사용하려면 저장소에서 `npm ci`와 `npm run build`를 실행한 뒤 `node dist/cli.js`를 사용합니다. OMP 19.6.1에서 확인했습니다.
 

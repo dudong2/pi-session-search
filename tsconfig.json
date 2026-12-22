@@ -12,5 +12,5 @@
     "noUncheckedIndexedAccess": true,
     "types": ["node"]
   },
-  "include": ["index.ts", "omp.ts", "src/**/*.ts", "tests/**/*.ts"]
+  "include": ["session-search.ts", "omp.ts", "src/**/*.ts", "tests/**/*.ts"]
 }

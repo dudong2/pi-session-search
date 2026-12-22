@@ -1,6 +1,6 @@
 {
   "name": "@dudong2/session-search",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dudong2/session-search.git"
@@ -9,7 +9,7 @@
     "access": "public"
   },
   "files": [
-    "index.ts",
+    "session-search.ts",
     "omp.ts",
     "dist",
     "src",
@@ -25,7 +25,7 @@
   },
   "pi": {
     "extensions": [
-      "./index.ts"
+      "./session-search.ts"
     ]
   },
   "scripts": {

@@ -15,7 +15,7 @@ export const MCP = {
   maxPort: 65535,
   path: "/mcp",
   protocolVersion: "2025-11-25",
-  serverVersion: "1.0.0",
+  serverVersion: "1.0.1",
   requestTimeoutMs: 10_000,
   curlExitGraceMs: 1_000,
   // JSON escaping can use up to six bytes per byte of searchable text.

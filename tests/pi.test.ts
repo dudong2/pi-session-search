@@ -20,7 +20,7 @@ import {
   resolveScope,
 } from "../src/projects.ts";
 
-const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
+const entry = fileURLToPath(new URL("../session-search.ts", import.meta.url));
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "local-session-pi-"));
