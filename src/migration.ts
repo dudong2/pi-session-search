@@ -15,7 +15,6 @@ import {
   readMarker,
   readScopeMarker,
   registerScopes,
-  resolveScope,
   sameScope,
   suggestedKey,
 } from "./projects.ts";
@@ -115,20 +114,13 @@ function registerPlan(
   });
 }
 
-function removeLegacyMarkers(
-  plan: LegacyPlan,
-  state: string,
-  selected: Map<string, Source>,
-) {
+function removeLegacyMarkers(plan: LegacyPlan, selected: Map<string, Source>) {
   for (const source of selected.values()) {
     if (!source.legacy) continue;
     const { root } = source.binding;
     try {
-      const committed = resolveScope(root, state);
       const marker = readScopeMarker(root);
       if (
-        committed?.root !== root ||
-        !sameScope(committed, source.binding) ||
         !marker ||
         "disabled" in marker ||
         !sameScope(marker, source.binding)
@@ -211,7 +203,7 @@ export function importLegacy(
   const selected = selectDistinct(sources, plan);
   if (apply) {
     registerPlan(state, plan, selected);
-    removeLegacyMarkers(plan, state, selected);
+    removeLegacyMarkers(plan, selected);
   }
   return plan;
 }

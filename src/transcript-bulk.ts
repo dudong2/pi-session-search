@@ -12,7 +12,7 @@ import {
   scopeRoots,
 } from "./projects.ts";
 import { object, type SessionSnapshot } from "./session-contract.ts";
-import { indexScopeSnapshot } from "./sessions.ts";
+import { saveSession } from "./shared-index.ts";
 import {
   type TranscriptHarness,
   type TranscriptHeader,
@@ -121,14 +121,13 @@ async function* sessionFiles(
 }
 
 function routeFor(
-  state: string,
   cwd: string,
   mappings: Mapping[],
   previous: Map<string, Scope>,
 ): Route | null {
   const path = historicalPath(cwd);
   if (isAbsolute(cwd)) {
-    const registered = resolveScope(cwd, state);
+    const registered = resolveScope(cwd);
     if (registered)
       return { target: parseScope(registered), source: "registered" };
   }
@@ -190,15 +189,15 @@ async function applyCandidates(
       if (snapshotDigest(snapshot) !== digests.get(candidate.path))
         throw new Error("session changed");
       if (candidate.route.source === "registered") {
-        const current = resolveScope(snapshot.cwd, state);
+        const current = resolveScope(snapshot.cwd);
         if (!current || !sameScope(current, candidate.route.target))
           throw new Error("scope changed");
       }
       reason = "scope-index-write-failed";
-      const result = indexScopeSnapshot(
+      const result = await saveSession(
         state,
-        snapshot,
         candidate.route.target,
+        snapshot,
         { preserveExisting: true },
       );
       if (result.status === "existing-conflict") {
@@ -267,7 +266,7 @@ export async function bulkIngestTranscripts(
     let route = routes.get(head.cwd);
     if (route === undefined) {
       try {
-        route = routeFor(state, head.cwd, mappings, previous);
+        route = routeFor(head.cwd, mappings, previous);
         routes.set(head.cwd, route);
       } catch {
         report.issues.push({

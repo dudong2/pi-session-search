@@ -8,7 +8,7 @@ import {
 import { indexWarnings } from "./index-warnings.ts";
 import { resolveScope, sameScope, stateDirectory } from "./projects.ts";
 import { object } from "./session-contract.ts";
-import { ingestSession } from "./sessions.ts";
+import { saveSessionSync } from "./shared-index.ts";
 import { projectOmpSession } from "./transcript-log.ts";
 
 // The adapter only relies on OMP 19's documented host surface. Use its injected
@@ -65,7 +65,7 @@ type OmpApi = {
         signal: AbortSignal | undefined,
         update: unknown,
         ctx: OmpContext,
-      ): Promise<ReturnType<ReturnType<typeof searchSession>["query"]>>;
+      ): ReturnType<ReturnType<typeof searchSession>["query"]>;
     },
   ): void;
 };
@@ -99,7 +99,7 @@ function indexCompletedOmpSession(
   if (!file) return;
   try {
     const state = stateDirectory();
-    const current = resolveScope(manager.getCwd(), state);
+    const current = resolveScope(manager.getCwd());
     if (!current || !lstatSync(file, { throwIfNoEntry: false })?.isFile())
       return;
     // OMP does not await notification hooks before print-mode shutdown. At
@@ -109,9 +109,9 @@ function indexCompletedOmpSession(
       manager.getHeader(),
       manager.getEntries(),
     );
-    const origin = resolveScope(snapshot.cwd, state);
+    const origin = resolveScope(snapshot.cwd);
     if (!origin || !sameScope(current, origin)) return;
-    ingestSession(state, snapshot);
+    saveSessionSync(state, current, snapshot);
     warnings.clear(file);
   } catch (error) {
     warnings.report(ctx.ui, file, error);

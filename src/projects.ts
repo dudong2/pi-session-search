@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, parse } from "node:path";
+import { basename, dirname, isAbsolute, join, parse } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { object } from "./session-contract.ts";
 
@@ -128,20 +128,38 @@ export function sameScope(a: Scope, b: Scope): boolean {
 }
 
 function scopeCatalog(state: string, writable: boolean) {
-  // The old project-only catalog and indexes remain untouched for recovery.
   const db = openDatabase(join(state, "scopes.sqlite"), writable);
   if (db && writable) {
     try {
-      db.exec(`CREATE TABLE IF NOT EXISTS roots (
-        root TEXT PRIMARY KEY, project TEXT NOT NULL, scope TEXT NOT NULL,
-        local_identity TEXT NOT NULL, UNIQUE(project, scope)
+      db.exec(`CREATE TABLE IF NOT EXISTS scopes (
+        project TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(project, scope)
       );`);
-    } catch (e) {
+    } catch (error) {
       db.close();
-      throw e;
+      throw error;
     }
   }
   return db;
+}
+
+function catalogScopes(db: DatabaseSync): Scope[] {
+  const scopes = new Map<string, Scope>();
+  // Read keys from the previous catalog so existing markers and indexes work immediately.
+  for (const table of ["scopes", "roots"]) {
+    if (
+      !db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
+        .get(table)
+    )
+      continue;
+    for (const row of db
+      .prepare(`SELECT DISTINCT project, scope FROM ${table}`)
+      .iterate()) {
+      const entry = parseScope(row);
+      scopes.set(`${entry.project}/${entry.scope}`, entry);
+    }
+  }
+  return [...scopes.values()];
 }
 
 export function directory(path: string): string {
@@ -319,74 +337,33 @@ export function* scopeRoots(cwd: string): Iterable<string> {
   }
 }
 
-function resolveBinding(cwd: string, state: string): ScopeBinding | null {
-  const db = scopeCatalog(state, false);
-  if (!db) return null;
+export function resolveScope(cwd: string): ScopeBinding | null {
+  for (const root of scopeRoots(cwd)) {
+    if (parse(root).root === root) return null;
+    const marker = readScopeMarker(root);
+    if (marker) return "disabled" in marker ? null : { ...marker, root };
+  }
+  return null;
+}
+
+function rememberScope(db: DatabaseSync, { project, scope }: Scope): void {
+  db.prepare("INSERT INTO scopes VALUES (?,?) ON CONFLICT DO NOTHING").run(
+    project,
+    scope,
+  );
+}
+
+function writeBindings<T>(
+  state: string,
+  run: (db: DatabaseSync, created: CreatedMarker[]) => T,
+): T {
+  const db = scopeCatalog(state, true);
+  if (!db) throw new Error("scope catalog unavailable");
   try {
-    const lookup = db.prepare(
-      "SELECT project, scope, local_identity FROM roots WHERE root=?",
-    );
-    for (const path of scopeRoots(cwd)) {
-      const match = lookup.get(path);
-      if (match) {
-        if (match.local_identity !== directoryIdentity(path)) return null;
-        return { ...parseScope(match), root: path };
-      }
-    }
-    return null;
+    return withMarkers((created) => transaction(db, () => run(db, created)));
   } finally {
     db.close();
   }
-}
-
-export function resolveScope(cwd: string, state: string): ScopeBinding | null {
-  const binding = resolveBinding(cwd, state);
-  if (!binding) return null;
-  const marker = readScopeMarker(binding.root);
-  if (marker && "disabled" in marker) return null;
-  matchingMarker(binding, marker);
-  return binding;
-}
-
-export function ensureRegisteredScope(cwd: string, state: string): boolean {
-  const binding = resolveScope(cwd, state);
-  if (!binding) return false;
-  withMarkers((created) => ensureMarker(binding, created));
-  return true;
-}
-
-function bind(db: DatabaseSync, binding: ScopeBinding): void {
-  const { root } = binding;
-  const { project, scope } = parseScope(binding);
-  if (directory(root) !== root) throw new Error("scope root changed");
-  if (parse(root).root === root)
-    throw new Error("cannot register a filesystem root");
-  const existing = db
-    .prepare("SELECT project, scope FROM roots WHERE root=?")
-    .get(root);
-  if (existing && !sameScope(parseScope(existing), binding))
-    throw new Error("root already belongs to a different project or scope");
-  const owner = db
-    .prepare(
-      "SELECT root, local_identity FROM roots WHERE project=? AND scope=?",
-    )
-    .get(project, scope);
-  if (typeof owner?.root === "string" && owner.root !== root) {
-    const old = lstatSync(owner.root, { throwIfNoEntry: false });
-    if (
-      old?.isDirectory() &&
-      directoryIdentity(owner.root) === owner.local_identity
-    )
-      throw new Error("project/scope already belongs to another local root");
-    db.prepare("DELETE FROM roots WHERE root=?").run(owner.root);
-  }
-  db.prepare(`INSERT INTO roots(root,project,scope,local_identity) VALUES (?,?,?,?)
-    ON CONFLICT(root) DO UPDATE SET local_identity=excluded.local_identity`).run(
-    root,
-    project,
-    scope,
-    directoryIdentity(root),
-  );
 }
 
 export function registerScopes(
@@ -395,21 +372,17 @@ export function registerScopes(
   verify?: (binding: ScopeBinding) => void,
 ) {
   if (!bindings.length) return;
-  const db = scopeCatalog(state, true);
-  if (!db) throw new Error("scope catalog unavailable");
-  try {
-    withMarkers((created) =>
-      transaction(db, () => {
-        for (const binding of bindings) {
-          verify?.(binding);
-          bind(db, binding);
-        }
-        for (const binding of bindings) ensureMarker(binding, created);
-      }),
-    );
-  } finally {
-    db.close();
-  }
+  writeBindings(state, (db, created) => {
+    for (const binding of bindings) {
+      if (directory(binding.root) !== binding.root)
+        throw new Error("scope root changed");
+      if (parse(binding.root).root === binding.root)
+        throw new Error("cannot register a filesystem root");
+      verify?.(binding);
+      ensureMarker(binding, created);
+      rememberScope(db, parseScope(binding));
+    }
+  });
 }
 
 export function registerScope(
@@ -422,44 +395,113 @@ export function registerScope(
   return binding;
 }
 
-export function listProjects(state: string) {
-  const db = scopeCatalog(state, false);
-  if (!db) return [];
+function nextScope(
+  db: DatabaseSync,
+  state: string,
+  project: string,
+  hint: string,
+) {
+  let base = "checkout";
   try {
-    const projects = new Map<string, { scope: string; root: string }[]>();
-    const rows = db
-      .prepare("SELECT project,scope,root FROM roots ORDER BY project,scope")
-      .all();
-    for (const row of rows) {
-      const { project, scope } = parseScope(row);
-      if (typeof row.root !== "string") throw new Error("invalid scope root");
-      const entries = projects.get(project) ?? [];
-      entries.push({ scope, root: row.root });
-      projects.set(project, entries);
-    }
-    return [...projects].map(([project, scopes]) => ({ project, scopes }));
-  } finally {
-    db.close();
+    base = key(suggestedKey(hint));
+  } catch {
+    // Folder names do not always make valid keys.
   }
+  const reserved = new Set(
+    [...catalogScopes(db), ...indexedScopes(state, project)]
+      .filter((scope) => scope.project === project)
+      .map((scope) => scope.scope),
+  );
+  let scope = base;
+  for (let number = 2; reserved.has(scope); number++) {
+    const suffix = `-${number}`;
+    scope = `${base.slice(0, 64 - suffix.length).replace(/-+$/, "")}${suffix}`;
+  }
+  return { project, scope };
 }
 
-export function registeredScope(
+export function allocateScope(
   state: string,
-  value: Scope,
-): ScopeBinding | null {
-  const { project, scope } = parseScope(value);
+  project: string,
+  hint: string,
+  requestedScope?: string,
+): Scope {
+  return writeBindings(state, (db) => {
+    const scope =
+      requestedScope === undefined
+        ? nextScope(db, state, key(project), hint)
+        : parseScope({ project, scope: requestedScope });
+    rememberScope(db, scope);
+    return scope;
+  });
+}
+
+export function writeProjectMarker(path: string, scope: Scope): ScopeBinding {
+  const root = directory(path);
+  if (parse(root).root === root)
+    throw new Error("cannot register a filesystem root");
+  const binding = { ...parseScope(scope), root };
+  withMarkers((created) => ensureMarker(binding, created));
+  return binding;
+}
+
+export function registerProject(
+  state: string,
+  projectKey: string,
+  path: string,
+): ScopeBinding {
+  const project = key(projectKey);
+  const root = directory(path);
+  if (parse(root).root === root)
+    throw new Error("cannot register a filesystem root");
+  return writeBindings(state, (db, created) => {
+    const existing = readScopeMarker(root);
+    if (existing && ("disabled" in existing || existing.project !== project))
+      throw new Error(
+        `existing ${SCOPE_MARKER} conflicts with project ${project}`,
+      );
+    const scope = existing ?? nextScope(db, state, project, basename(root));
+    const binding = { ...scope, root };
+    ensureMarker(binding, created);
+    rememberScope(db, scope);
+    return binding;
+  });
+}
+
+export function listProjects(state: string) {
   const db = scopeCatalog(state, false);
-  if (!db) return null;
-  try {
-    const row = db
-      .prepare("SELECT root FROM roots WHERE project=? AND scope=?")
-      .get(project, scope);
-    if (typeof row?.root !== "string") return null;
-    const found = resolveScope(row.root, state);
-    return found && sameScope(found, value) ? found : null;
-  } finally {
-    db.close();
+  const projects = new Map<string, Set<string>>();
+  function add({ project, scope }: Scope) {
+    const entries = projects.get(project) ?? new Set();
+    entries.add(scope);
+    projects.set(project, entries);
   }
+  if (db) {
+    try {
+      for (const scope of catalogScopes(db)) add(scope);
+    } finally {
+      db.close();
+    }
+  }
+  const root = stateSubdirectory(state, ["projects"], false);
+  if (root) {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      let project: string;
+      try {
+        project = key(entry.name);
+      } catch {
+        continue;
+      }
+      for (const scope of indexedScopes(state, project)) add(scope);
+    }
+  }
+  return [...projects]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([project, scopes]) => ({
+      project,
+      scopes: [...scopes].sort().map((scope) => ({ scope })),
+    }));
 }
 
 function stateSubdirectory(

@@ -8,7 +8,7 @@ import {
 } from "./extension-shared.ts";
 import { indexWarnings } from "./index-warnings.ts";
 import { resolveScope, sameScope, stateDirectory } from "./projects.ts";
-import { ingestSession } from "./sessions.ts";
+import { saveSession } from "./shared-index.ts";
 import { readTranscriptSnapshot } from "./transcript-log.ts";
 
 const id = Type.String({ minLength: 1, maxLength: 160 });
@@ -38,12 +38,12 @@ async function indexCompletedPiSession(
   if (!file) return;
   try {
     const state = stateDirectory();
-    const current = resolveScope(manager.getCwd(), state);
+    const current = resolveScope(manager.getCwd());
     if (!current) return;
     const snapshot = await readTranscriptSnapshot("pi", file);
-    const origin = resolveScope(snapshot.cwd, state);
+    const origin = resolveScope(snapshot.cwd);
     if (!origin || !sameScope(current, origin)) return;
-    ingestSession(state, snapshot);
+    await saveSession(state, current, snapshot);
     warnings.clear(file);
   } catch (error) {
     warnings.report(ctx.ui, file, error);

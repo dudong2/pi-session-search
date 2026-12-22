@@ -1,19 +1,16 @@
 import { basename } from "node:path";
 import {
-  ensureRegisteredScope,
   key,
-  listProjects,
   readScopeMarker,
-  registerScope,
   rememberScopeSkip,
+  resolveScope,
   stateDirectory,
   suggestedKey,
   suggestedProjectRoot,
 } from "./projects.ts";
-import { querySessions } from "./sessions.ts";
+import { searchProject, searchProjects, setupProject } from "./shared-index.ts";
 
 export type SearchUI = {
-  confirm(title: string, text: string): Promise<boolean>;
   input(title: string, placeholder?: string): Promise<string | undefined>;
   select(title: string, options: string[]): Promise<string | undefined>;
   notify(message: string, severity: "info" | "warning"): void;
@@ -32,28 +29,14 @@ export async function configureProject(ctx: SearchContext): Promise<void> {
   try {
     const state = stateDirectory();
     const cwd = ctx.sessionManager.getCwd();
-    if (ensureRegisteredScope(cwd, state)) return;
+    if (resolveScope(cwd)) return;
     const root = suggestedProjectRoot(cwd);
-    const existing = readScopeMarker(root);
-    if (existing && "disabled" in existing) return;
-    if (existing) {
-      if (
-        !(await ctx.ui.confirm(
-          "기존 프로젝트와 scope에 연결할까요?",
-          `${existing.project}/${existing.scope} — ${JSON.stringify(root)}`,
-        ))
-      )
-        return;
-      registerScope(state, existing, root);
-      ctx.ui.notify(
-        `${existing.project}/${existing.scope}에 연결했습니다.`,
-        "info",
-      );
-      return;
-    }
+    if (readScopeMarker(root)) return;
     const create = "새 프로젝트 만들기";
     const skip = "건너뛰기 (검색·인덱싱 안 함, 다시 묻지 않음)";
-    const projects = listProjects(state).map(({ project }) => project);
+    const projects = (await searchProjects(state)).map(
+      ({ project }) => project,
+    );
     const answer = await ctx.ui.select(
       `어느 프로젝트에 연결할까요? ${JSON.stringify(root)}`,
       [skip, create, ...projects],
@@ -63,26 +46,18 @@ export async function configureProject(ctx: SearchContext): Promise<void> {
       rememberScopeSkip(root);
       return;
     }
-    const suggestion = suggestedKey(basename(root));
+    const suggestion = suggestedKey(basename(root)) || "project";
     const project =
       answer === create
         ? await ctx.ui.input("새 프로젝트 키", suggestion)
         : answer;
     if (project === undefined) return;
-    const scope = await ctx.ui.input("이 폴더의 scope 키", suggestion);
-    if (scope === undefined) return;
-    const binding = registerScope(
+    const binding = await setupProject(
       state,
-      {
-        project: project.trim() || suggestion,
-        scope: scope.trim() || suggestion,
-      },
+      project.trim() || suggestion,
       root,
     );
-    ctx.ui.notify(
-      `${binding.project}/${binding.scope}에 연결했습니다.`,
-      "info",
-    );
+    ctx.ui.notify(`${binding.project}에 연결했습니다.`, "info");
   } catch (error) {
     ctx.ui.notify(
       `프로젝트 연결 실패: ${error instanceof Error ? error.message : String(error)}`,
@@ -128,14 +103,22 @@ export function searchSession() {
         }
       },
     },
-    query(args: unknown, signal: AbortSignal | undefined, ctx: SearchContext) {
+    async query(
+      args: unknown,
+      signal: AbortSignal | undefined,
+      ctx: SearchContext,
+    ) {
       signal?.throwIfAborted();
-      const data = querySessions(
-        stateDirectory(),
-        ctx.sessionManager.getCwd(),
-        args,
-        additionalProjects,
-      );
+      const binding = resolveScope(ctx.sessionManager.getCwd());
+      const data = binding
+        ? await searchProject(
+            stateDirectory(),
+            binding.project,
+            args,
+            additionalProjects,
+            signal,
+          )
+        : { status: "unregistered" };
       return {
         content: [{ type: "text" as const, text: JSON.stringify(data) }],
         details: undefined,

@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { registerScope } from "../src/projects.ts";
+import { SCOPE_MARKER, registerScope } from "../src/projects.ts";
 import { ingestSession, querySessions } from "../src/sessions.ts";
+import { saveSession, saveSessionSync } from "../src/shared-index.ts";
 import { readTranscriptSnapshot } from "../src/transcript-log.ts";
 
 const at = "2026-12-15T12:00:00.000Z";
@@ -271,4 +280,131 @@ test("stdio session_query uses the launch project's OMP and Codex index", {
   const exited = once(server, "exit");
   server.stdin.end();
   assert.deepEqual(await exited, [0, null]);
+});
+
+test("shared MCP accepts all three adapters and reuses a marker from another path", {
+  timeout: 15000,
+}, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "session-search-shared-"));
+  const cwd = join(dir, "original");
+  const moved = join(dir, "moved");
+  const clientState = join(dir, "client-state");
+  const serverState = join(dir, "server-state");
+  mkdirSync(cwd);
+  mkdirSync(moved);
+  const server = spawn(process.execPath, [cli, "mcp", "--http", "0"], {
+    cwd: dir,
+    env: { ...process.env, SESSION_SEARCH_STATE_DIR: serverState },
+  });
+  t.after(async () => {
+    if (server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill();
+      await exited;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const ready = createInterface({ input: server.stderr })[
+    Symbol.asyncIterator
+  ]();
+  let url: string | undefined;
+  while (!url) {
+    const line = await ready.next();
+    assert.ok(!line.done, "shared MCP exited before listening");
+    url = line.value.match(/http:\/\/127\.0\.0\.1:\d+\/mcp/)?.[0];
+  }
+  const env = {
+    ...process.env,
+    SESSION_SEARCH_MCP_URL: url,
+    SESSION_SEARCH_STATE_DIR: clientState,
+  };
+  const run = async (args: string[], input?: unknown, root = cwd) => {
+    const child = spawn(process.execPath, [cli, ...args], { cwd: root, env });
+    const exited = once(child, "close");
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.stdin.end(input === undefined ? "" : JSON.stringify(input));
+    assert.deepEqual(await exited, [0, null], stderr);
+    return stdout ? JSON.parse(stdout) : undefined;
+  };
+  const start = (root: string) =>
+    run(
+      ["codex-start"],
+      {
+        hook_event_name: "SessionStart",
+        cwd: root,
+        source: "startup",
+      },
+      root,
+    );
+  assert.match(
+    (await start(cwd)).hookSpecificOutput.additionalContext,
+    /one-time choice/,
+  );
+  const selection = await run(["project", "add", "shared"]);
+  assert.deepEqual(JSON.parse(readFileSync(join(cwd, SCOPE_MARKER), "utf8")), {
+    project: "shared",
+    scope: "original",
+  });
+  copyFileSync(join(cwd, SCOPE_MARKER), join(moved, SCOPE_MARKER));
+  assert.match(
+    (await start(moved)).hookSpecificOutput.additionalContext,
+    /Session Search is connected/,
+  );
+
+  const rollout = join(dir, "rollout.jsonl");
+  write(rollout, [
+    metadata(cwd),
+    event("user_message", { message: "shared needle codex" }),
+  ]);
+  await run(["codex-stop"], {
+    hook_event_name: "Stop",
+    cwd,
+    session_id: "codex-1",
+    transcript_path: rollout,
+  });
+  const projected = {
+    version: 1 as const,
+    sessionId: "adapter-session",
+    cwd,
+    messages: [
+      {
+        id: "turn",
+        parentId: null,
+        role: "user" as const,
+        at,
+        text: "shared needle",
+      },
+    ],
+  };
+  const previousUrl = process.env.SESSION_SEARCH_MCP_URL;
+  process.env.SESSION_SEARCH_MCP_URL = url;
+  try {
+    await saveSession(clientState, selection, { ...projected, harness: "pi" });
+    saveSessionSync(clientState, selection, { ...projected, harness: "omp" });
+  } finally {
+    if (previousUrl === undefined) delete process.env.SESSION_SEARCH_MCP_URL;
+    else process.env.SESSION_SEARCH_MCP_URL = previousUrl;
+  }
+  const found = await run(["query"], { mode: "search", text: "needle" }, moved);
+  assert.deepEqual(
+    found.hits
+      .map(({ ref }: { ref: { harness: string } }) => ref.harness)
+      .sort(),
+    ["codex", "omp", "pi"],
+  );
+  assert.deepEqual(await run(["project", "list"]), [
+    { project: "shared", scopes: [{ scope: "original" }] },
+  ]);
+  assert.equal(existsSync(clientState), false);
+  assert.equal(
+    (await fetch(url, { headers: { origin: "https://example.test" } })).status,
+    403,
+  );
 });

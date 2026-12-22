@@ -81,7 +81,6 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
     sessionManager: SessionManager,
     choose: (options: string[]) => string | undefined,
     mode: "tui" | "rpc" = "tui",
-    confirm = false,
   ) => {
     const { runner } = await setup(sessionManager);
     runner.setUIContext(
@@ -90,11 +89,12 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
         async select(_title, options) {
           return choose(options);
         },
-        async input(title, suggestion) {
-          return title === "새 프로젝트 키" ? "my-project" : suggestion;
+        async input(title) {
+          assert.equal(title, "새 프로젝트 키");
+          return "my-project";
         },
         async confirm() {
-          return confirm;
+          assert.fail("unexpected project confirmation");
         },
         notify(_message, severity) {
           assert.notEqual(severity, "warning");
@@ -122,7 +122,7 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
     disabled: true,
   });
   assert.deepEqual(listProjects(state), []);
-  assert.equal(resolveScope(nested, state), null);
+  assert.equal(resolveScope(nested), null);
   await start(SessionManager.create(cwd, logs), unexpected);
   await start(SessionManager.create(nested, logs), unexpected);
   assert.equal(prompts, 0);
@@ -133,7 +133,7 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
   const [project] = listProjects(state);
   assert.ok(project);
   assert.equal(project.project, "my-project");
-  assert.equal(resolveScope(nested, state)?.project, project.project);
+  assert.equal(resolveScope(nested)?.project, project.project);
   const original = await readFile(join(cwd, SCOPE_MARKER), "utf8");
   await start(SessionManager.create(nested, logs), unexpected);
   assert.equal(prompts, 0);
@@ -151,14 +151,11 @@ test("Pi startup can skip, create or link, and only prompts for unregistered per
   });
   const moved = join(dir, "moved-root");
   await mkdir(moved);
-  await writeFile(
-    join(moved, SCOPE_MARKER),
-    JSON.stringify({ project: "elsewhere", scope: "src" }),
-  );
+  await writeFile(join(moved, SCOPE_MARKER), original);
   await start(SessionManager.create(moved, logs), unexpected);
-  assert.equal(resolveScope(moved, state), null);
-  await start(SessionManager.create(moved, logs), unexpected, "tui", true);
-  assert.equal(resolveScope(moved, state)?.project, "elsewhere");
+  assert.equal(resolveScope(moved)?.project, "my-project");
+  assert.equal(resolveScope(moved)?.scope, "project");
+  assert.equal(resolveScope(cwd)?.scope, "project");
   assert.equal(prompts, 0);
 });
 

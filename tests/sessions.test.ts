@@ -23,9 +23,9 @@ import {
 import {
   SCOPE_MARKER,
   directoryIdentity,
-  ensureRegisteredScope,
   listProjects,
   openDatabase,
+  registerProject,
   registerScope,
   rememberScopeSkip,
   resolveScope,
@@ -110,38 +110,42 @@ function ompLog(cwd: string) {
   ] as const;
 }
 
-test("projects bind explicit roots, not nested repositories or matching origin paths", (t) => {
+test("project markers apply within their repository boundary", (t) => {
   const { a, b, state } = fixture(t);
   const p = registerScope(state, { project: "one", scope: "a" }, a);
-  assert.deepEqual(resolveScope(a, state), p);
-  assert.equal(resolveScope(b, state), null);
+  assert.deepEqual(resolveScope(a), p);
+  assert.equal(resolveScope(b), null);
   const child = join(a, "repo");
   mkdirSync(child);
-  assert.deepEqual(resolveScope(child, state), p);
+  assert.deepEqual(resolveScope(child), p);
   writeFileSync(join(child, ".git"), "gitdir: arbitrary\n");
-  assert.equal(resolveScope(child, state), null);
-  assert.throws(() => registerScope(state, p, b), /another local root/);
+  assert.equal(resolveScope(child), null);
   const other = registerScope(state, { project: "one", scope: "b" }, b);
-  assert.deepEqual(resolveScope(b, state), other);
+  assert.deepEqual(resolveScope(b), other);
   assert.throws(
     () => registerScope(state, { project: "two", scope: "b" }, b),
-    /different project/,
+    /does not match/,
   );
-  renameSync(b, `${b}-before-move`);
+  const old = `${b}-before-move`;
+  renameSync(b, old);
   mkdirSync(b);
-  assert.equal(resolveScope(b, state), null);
-  registerScope(state, other, b);
-  assert.deepEqual(resolveScope(b, state), other);
+  assert.equal(resolveScope(b), null);
+  assert.equal(resolveScope(old)?.scope, other.scope);
+  copyFileSync(join(old, SCOPE_MARKER), join(b, SCOPE_MARKER));
+  assert.deepEqual(resolveScope(b), other);
 });
 
-test("scope markers are not authorization and never overwrite a conflicting file", (t) => {
+test("a copied scope marker works directly and registration preserves conflicting markers", (t) => {
   const { a, b, state } = fixture(t);
-  const project = registerScope(state, { project: "trusted", scope: "a" }, a);
+  registerScope(state, { project: "trusted", scope: "a" }, a);
   const original = readFileSync(join(a, SCOPE_MARKER), "utf8");
   const copied = join(b, SCOPE_MARKER);
   writeFileSync(copied, original);
-  assert.equal(resolveScope(b, state), null);
-  assert.equal(ensureRegisteredScope(b, state), false);
+  assert.deepEqual(resolveScope(b), {
+    project: "trusted",
+    scope: "a",
+    root: realpathSync(b),
+  });
   assert.throws(
     () => registerScope(state, { project: "another", scope: "b" }, b),
     /does not match/,
@@ -153,17 +157,86 @@ test("scope markers are not authorization and never overwrite a conflicting file
   assert.equal(readFileSync(copied, "utf8"), original);
   const oldRootMarker = join(a, SCOPE_MARKER);
   unlinkSync(oldRootMarker);
-  assert.deepEqual(resolveScope(a, state), project);
-  assert.equal(ensureRegisteredScope(a, state), true);
-  assert.deepEqual(JSON.parse(readFileSync(oldRootMarker, "utf8")), {
-    project: "trusted",
-    scope: "a",
-  });
+  assert.equal(resolveScope(a), null);
+  assert.throws(() => readFileSync(oldRootMarker), { code: "ENOENT" });
   writeFileSync(
     oldRootMarker,
     JSON.stringify({ ...JSON.parse(original), project: "wrong" }),
   );
-  assert.throws(() => resolveScope(a, state), /does not match/);
+  assert.equal(resolveScope(a)?.project, "wrong");
+});
+
+test("CLI searches an existing index from a copied marker without registering the new path", (t) => {
+  const { a, b, state } = fixture(t);
+  const selection = { project: "trusted", scope: "app" };
+  const marker = JSON.stringify(selection);
+  writeFileSync(join(a, SCOPE_MARKER), marker);
+  const db = openDatabase(join(state, "scopes.sqlite"), true);
+  assert.ok(db);
+  try {
+    db.exec(
+      "CREATE TABLE roots(root TEXT PRIMARY KEY, project TEXT NOT NULL, scope TEXT NOT NULL, local_identity TEXT NOT NULL, UNIQUE(project, scope));",
+    );
+    db.prepare("INSERT INTO roots VALUES (?,?,?,?)").run(
+      realpathSync(a),
+      selection.project,
+      selection.scope,
+      "old-device-identity",
+    );
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(resolveScope(a), {
+    ...selection,
+    root: realpathSync(a),
+  });
+  ingestSession(state, snapshot(a, "이동해도 보이는 기록"));
+  const query = { mode: "search", text: "이동해도" };
+  const before = querySessions(state, a, query);
+  assert.ok("hits" in before && before.hits?.length === 1);
+  writeFileSync(join(b, SCOPE_MARKER), marker);
+  const search = spawnSync(
+    process.execPath,
+    [new URL("../dist/cli.js", import.meta.url).pathname, "query"],
+    {
+      cwd: b,
+      encoding: "utf8",
+      env: { ...process.env, SESSION_SEARCH_STATE_DIR: state },
+      input: JSON.stringify(query),
+    },
+  );
+  assert.equal(search.status, 0, search.stderr);
+  assert.deepEqual(JSON.parse(search.stdout), before);
+  assert.deepEqual(querySessions(state, b, query), before);
+  assert.deepEqual(querySessions(state, a, query), before);
+  const ref = before.hits[0]?.ref;
+  assert.ok(ref);
+  assert.equal(querySessions(state, b, { mode: "around", ref }).status, "ok");
+
+  renameSync(a, `${a}-previous`);
+  const imported = ingestSession(
+    state,
+    snapshot(a, "옛 경로의 기록"),
+    selection,
+  );
+  assert.equal(imported.status, "indexed");
+  const after = querySessions(state, b, { mode: "search", text: "옛 경로" });
+  assert.ok("hits" in after && after.hits?.length === 1);
+});
+
+test("project-only registration allocates distinct scopes without reusing an offline index", (t) => {
+  const { a, b, state } = fixture(t);
+  const first = join(a, "checkout");
+  const second = join(b, "checkout");
+  mkdirSync(first);
+  mkdirSync(second);
+  assert.ok(
+    scopeIndexDirectory(state, { project: "shared", scope: "checkout" }, true),
+  );
+  const binding = registerProject(state, "shared", first);
+  assert.equal(binding.scope, "checkout-2");
+  assert.deepEqual(registerProject(state, "shared", first), binding);
+  assert.equal(registerProject(state, "shared", second).scope, "checkout-3");
 });
 
 test("disabled markers block inherited and existing scope bindings without overwriting a marker", (t) => {
@@ -175,10 +248,10 @@ test("disabled markers block inherited and existing scope bindings without overw
 
   const child = join(binding.root, "child");
   mkdirSync(child);
-  assert.deepEqual(resolveScope(child, state), binding);
+  assert.deepEqual(resolveScope(child), binding);
   rememberScopeSkip(child);
   rememberScopeSkip(child);
-  assert.equal(resolveScope(child, state), null);
+  assert.equal(resolveScope(child), null);
   assert.deepEqual(ingestSession(state, snapshot(child, "not indexed")), {
     status: "unregistered",
   });
@@ -192,8 +265,7 @@ test("disabled markers block inherited and existing scope bindings without overw
   );
 
   copyFileSync(join(child, SCOPE_MARKER), join(a, SCOPE_MARKER));
-  assert.equal(resolveScope(a, state), null);
-  assert.equal(ensureRegisteredScope(a, state), false);
+  assert.equal(resolveScope(a), null);
   assert.deepEqual(querySessions(state, a, { mode: "search", text: "test" }), {
     status: "unregistered",
   });
@@ -358,7 +430,7 @@ test("identical session IDs are isolated per scope, with project-wide and explic
   );
 });
 
-test("a portable marker and scope DB work on a new checkout after explicit registration", (t) => {
+test("a portable marker and scope DB work on a new checkout without a local catalog", (t) => {
   const { root, a, b, state } = fixture(t);
   const selection = { project: "portable", scope: "src" };
   registerScope(state, selection, a);
@@ -373,8 +445,6 @@ test("a portable marker and scope DB work on a new checkout after explicit regis
     JSON.stringify({ ...selection, metadata: "allowed" }),
   );
   const q = { mode: "search", text: "데이터" };
-  assert.equal(querySessions(target, b, q).status, "unregistered");
-  registerScope(target, selection, b);
   const result = querySessions(target, b, q);
   assert.ok("hits" in result && result.hits);
   assert.equal(result.hits[0]?.ref.scope, "src");
@@ -404,10 +474,10 @@ test("import-registered migrates verified roots but leaves the old index intact"
   ]);
   assert.deepEqual(preview.legacyIndexes, [path]);
   assert.equal(preview.skipped.length, 1);
-  assert.equal(resolveScope(a, state), null);
+  assert.equal(resolveScope(a), null);
   importRegistered(state, true);
-  assert.equal(resolveScope(a, state)?.project, "old-project");
-  assert.equal(resolveScope(b, state), null);
+  assert.equal(resolveScope(a)?.project, "old-project");
+  assert.equal(resolveScope(b), null);
   assert.ok(readFileSync(path));
 });
 
@@ -463,7 +533,7 @@ test("legacy apply removes only verified markers after writing readable keys", (
   assert.equal(result.skipped.length, 2);
   assert.deepEqual(result.removed, []);
   assert.equal(readFileSync(good, "utf8"), marker);
-  assert.equal(resolveScope(a, state), null);
+  assert.equal(resolveScope(a), null);
   const migrated = join(a, ".session-search.json");
   assert.throws(() => readFileSync(migrated), { code: "ENOENT" });
   const canonicalSource = realpathSync(good);
@@ -473,18 +543,18 @@ test("legacy apply removes only verified markers after writing readable keys", (
     scope: "a",
   });
   assert.throws(() => readFileSync(join(b, SCOPE_MARKER)), { code: "ENOENT" });
-  assert.deepEqual(resolveScope(a, state), {
+  assert.deepEqual(resolveScope(a), {
     project: "keep",
     scope: "a",
     root: realpathSync(a),
   });
-  assert.equal(resolveScope(b, state), null);
+  assert.equal(resolveScope(b), null);
   assert.equal(readFileSync(path, "utf8"), original);
   assert.throws(() => readFileSync(good), { code: "ENOENT" });
   assert.equal(readFileSync(stale, "utf8"), marker);
   assert.equal(readFileSync(unrelated, "utf8"), unrelatedData);
   assert.deepEqual(importLegacy(state, path, true).removed, []);
-  assert.equal(resolveScope(a, state)?.project, "keep");
+  assert.equal(resolveScope(a)?.project, "keep");
 });
 
 test("a conflicting marker rolls back the whole legacy apply", (t) => {
@@ -538,8 +608,8 @@ test("CLI searches Pi, OMP, and Codex sessions across roots of one project", (t)
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
-  run(["project", "add", "test-project", "a"]);
-  run(["project", "add", "test-project", "b", b]);
+  assert.equal(run(["project", "add", "test-project"]).scope, "a");
+  assert.equal(run(["project", "add", "test-project", "--path", b]).scope, "b");
   const [header, entries] = ompLog("/old-machine/deleted-checkout");
   const file = join(root, "history.jsonl");
   writeFileSync(

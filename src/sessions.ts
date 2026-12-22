@@ -7,7 +7,6 @@ import {
   key,
   openDatabase,
   parseScope,
-  registeredScope,
   resolveScope,
   scopeIndexDirectory,
   transaction,
@@ -91,9 +90,7 @@ function redact(value: string): string {
 
 export function ingestSession(state: string, input: unknown, target?: Scope) {
   const snapshot = parseSnapshot(input);
-  const binding = target
-    ? registeredScope(state, target)
-    : resolveScope(snapshot.cwd, state);
+  const binding = target ?? resolveScope(snapshot.cwd);
   if (!binding) return { status: "unregistered" as const };
   return indexScopeSnapshot(state, snapshot, binding);
 }
@@ -101,7 +98,7 @@ export function ingestSession(state: string, input: unknown, target?: Scope) {
 // The bulk operator can explicitly map historical folders to offline scopes.
 export function indexScopeSnapshot(
   state: string,
-  snapshot: SessionSnapshot,
+  snapshot: Omit<SessionSnapshot, "cwd">,
   scope: Scope,
   options: { preserveExisting?: boolean } = {},
 ) {
@@ -418,12 +415,21 @@ export function querySessions(
   query: unknown,
   additionalProjects: readonly string[] = [],
 ) {
-  const q = parseQuery(query);
-  const binding = resolveScope(cwd, state);
+  const binding = resolveScope(cwd);
   if (!binding) return { status: "unregistered" as const };
+  return queryProject(state, binding.project, query, additionalProjects);
+}
+
+export function queryProject(
+  state: string,
+  projectKey: string,
+  query: unknown,
+  additionalProjects: readonly string[] = [],
+) {
+  const q = parseQuery(query);
   if (additionalProjects.length > 20)
     throw new Error("at most 20 additional projects");
-  const { project } = binding;
+  const project = key(projectKey);
   const allowed = new Set([project, ...additionalProjects.map(key)]);
   if (q.mode === "search")
     return {
