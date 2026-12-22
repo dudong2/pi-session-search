@@ -49,11 +49,7 @@ function fixture(t: { after: (run: () => void) => void }) {
   return { root, a, b, state: join(root, "state") };
 }
 
-function snapshot(
-  cwd: string,
-  text: string,
-  harness = "codex",
-): SessionSnapshot {
+function snapshot(cwd: string, text: string, harness = "pi"): SessionSnapshot {
   return {
     version: 1,
     harness,
@@ -372,7 +368,7 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   assert.equal(find("npm").length, 1);
   const match = find("rev.2").at(0);
   assert.ok(match);
-  assert.equal(match.ref.harness, "codex");
+  assert.equal(match.ref.harness, "pi");
   assert.match(match.excerpt, /REDACTED/);
   assert.doesNotMatch(match.excerpt, /synthetic_secret_for_test/);
   assert.equal(
@@ -595,7 +591,7 @@ test("a conflicting marker rolls back the whole legacy apply", (t) => {
   }
 });
 
-test("CLI searches Pi, OMP, and Codex sessions across roots of one project", (t) => {
+test("CLI searches Pi, OMP, and generic snapshots across roots of one project", (t) => {
   const { root, a, b, state } = fixture(t);
   const run = (args: string[], input?: unknown) => {
     const result = spawnSync(
@@ -623,7 +619,7 @@ test("CLI searches Pi, OMP, and Codex sessions across roots of one project", (t)
   run(["ingest", "--pi", file, "--scope", "test-project/a"]);
   run(
     ["ingest"],
-    snapshot(b, "설치 기록은 다른 하네스에도 있습니다.", "codex"),
+    snapshot(b, "설치 기록은 다른 하네스에도 있습니다.", "standalone"),
   );
   const other = join(root, "elsewhere");
   mkdirSync(other);
@@ -634,10 +630,10 @@ test("CLI searches Pi, OMP, and Codex sessions across roots of one project", (t)
     new Set(result.hits.map(({ ref }) => ref.harness));
   assert.deepEqual(
     harnesses(run(["query"], q)),
-    new Set(["pi", "omp", "codex"]),
+    new Set(["pi", "omp", "standalone"]),
   );
   assert.deepEqual(
     harnesses(run(["query", "--project", "other-project"], q)),
-    new Set(["pi", "omp", "codex", "external"]),
+    new Set(["pi", "omp", "standalone", "external"]),
   );
 });

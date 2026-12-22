@@ -5,7 +5,7 @@ import {
   SNAPSHOT,
 } from "./constants.ts";
 
-export type RecordValue = Record<string, unknown>;
+type RecordValue = Record<string, unknown>;
 export type Role = "user" | "assistant";
 export type SessionMessage = {
   id: string;

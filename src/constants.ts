@@ -23,13 +23,24 @@ export const MCP = {
   tools: {
     query: "session_query",
     ingest: "session_ingest",
+    saveOutput: "session_save_output",
     projects: "session_projects",
     allocateScope: "session_allocate_scope",
   },
 } as const;
 
+export const INSTALL = {
+  packageName: "@dudong2/session-search",
+  repository: "github.com/dudong2/session-search",
+  launchAgent: "com.github.dudong2.session-search",
+  piAgentEnv: "PI_CODING_AGENT_DIR",
+  extensionFile: "session-search.ts",
+  startupTimeoutMs: 10_000,
+  probeIntervalMs: 100,
+} as const;
+
 export const QUERY = {
-  modes: ["search", "around"],
+  modes: ["search", "around", "output"],
   maxTextLength: 300,
   defaultHits: 8,
   maxHits: 20,
@@ -43,8 +54,20 @@ export const QUERY = {
   projectsCommand: "session-search-projects",
 } as const;
 
+export const TOOL_OUTPUT = {
+  receipt: "[session-search output]",
+  piContextReceipt: "[context-sidecar]",
+  captureBytes: 24 * KIB,
+  captureLines: 300,
+  previewCharacters: 768,
+  maxBytes: MIB,
+  maxScopeBytes: 32 * MIB,
+  retentionMs: 7 * 24 * 60 * 60 * 1000,
+  writeTimeoutMs: 1500,
+} as const;
+
 export const TRANSCRIPT = {
-  harnesses: ["pi", "omp", "codex"],
+  harnesses: ["pi", "omp"],
   maxLogBytes: 512 * MIB,
   maxRecordBytes: 16 * MIB,
   maxHeaderBytes: 64 * KIB,
@@ -76,6 +99,7 @@ export const PROJECT = {
 } as const;
 
 export const STORAGE = {
+  endpointSettings: "mcp.json",
   scopeCatalog: "scopes.sqlite",
   legacyCatalog: "projects.sqlite",
   sessionsDatabase: "sessions.sqlite",

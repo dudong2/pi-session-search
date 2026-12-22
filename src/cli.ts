@@ -35,14 +35,14 @@ import {
   readTranscriptSnapshot,
 } from "./transcript-log.ts";
 
-const help = `${APP_NAME} ingest [--pi SESSION.jsonl | --omp SESSION.jsonl | --codex ROLLOUT.jsonl] [--scope PROJECT/SCOPE]
+const help = `${APP_NAME} ingest [--pi SESSION.jsonl | --omp SESSION.jsonl] [--scope PROJECT/SCOPE]
   Reads a v${SNAPSHOT.version} snapshot on stdin without a transcript flag. --scope sets the logical destination.
-${APP_NAME} ingest (--pi-dir | --omp-dir | --codex-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
+${APP_NAME} ingest (--pi-dir | --omp-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
   Preview by default. --apply requires every selected session to be mapped and readable.
   OMP directory imports read main sessions, not nested subagents or tool journals.
-${APP_NAME} codex-start | codex-stop    # Codex hook JSON on stdin
 ${APP_NAME} mcp                         # Current project's ${MCP.tools.query} over stdio
 ${APP_NAME} mcp --http [PORT]           # Shared server on ${MCP.host} (default: ${MCP.port})
+${APP_NAME} setup [--port PORT] [--dry-run] # Install the shared server and configure installed agents on macOS
 ${APP_NAME} query [--project KEY]...   # query JSON on stdin; add projects explicitly
 ${APP_NAME} project list
 ${APP_NAME} project add PROJECT [--path PATH]  # allocate a scope for a new folder
@@ -130,18 +130,20 @@ async function ingest(state: string, args: string[]) {
 async function run(args: string[]) {
   const [command, action, value, extra, path] = args;
   const state = stateDirectory();
-  if (command === "codex-start" && args.length === 1) {
-    const { onCodexStart } = await import("./codex.ts");
-    return onCodexStart(await readInput(), [
-      process.execPath,
-      process.argv[1] ?? APP_NAME,
-    ]);
+  if (command === "setup") {
+    let port: number = MCP.port;
+    let dryRun = false;
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === "--dry-run" && !dryRun) dryRun = true;
+      else if (args[i] === "--port" && /^\d{1,5}$/.test(args[i + 1] ?? ""))
+        port = Number(args[++i]);
+      else return usage();
+    }
+    if (port < 1 || port > MCP.maxPort || !process.argv[1]) return usage();
+    const { setup } = await import("./setup.ts");
+    return setup(state, process.argv[1], port, dryRun);
   }
   if (command === "ingest") return ingest(state, args.slice(1));
-  if (command === "codex-stop" && args.length === 1) {
-    const { onCodexStop } = await import("./codex.ts");
-    return onCodexStop(state, await readInput());
-  }
   if (command === "mcp" && args.length === 1) {
     const { serveSessionSearch } = await import("./mcp.ts");
     serveSessionSearch(state, process.cwd());

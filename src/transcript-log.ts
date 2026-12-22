@@ -1,6 +1,5 @@
 import { constants } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
-import { codexHeader, codexProjection } from "./codex-log.ts";
 import { KIB, MAX_CWD_LENGTH, MIB, SNAPSHOT, TRANSCRIPT } from "./constants.ts";
 import {
   checkSnapshotMessageCount,
@@ -15,9 +14,8 @@ const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
 export type TranscriptHarness = (typeof TRANSCRIPT.harnesses)[number];
 export type TranscriptHeader = { sessionId: string; cwd: string };
-type PiStyleHarness = Exclude<TranscriptHarness, "codex">;
 
-function piStyleHeader(value: unknown): TranscriptHeader | null {
+function sessionHeader(value: unknown): TranscriptHeader | null {
   const h = object(value);
   if (h.type !== "session") return null;
   if (h.version !== 2 && h.version !== 3)
@@ -42,7 +40,7 @@ function visibleText(content: unknown): string {
     .join("\n");
 }
 
-function piStyleProjection(harness: PiStyleHarness, head: TranscriptHeader) {
+function sessionProjection(harness: TranscriptHarness, head: TranscriptHeader) {
   const visible = new Map<string, string | null>();
   const messages: unknown[] = [];
   let entryCount = 0;
@@ -101,9 +99,9 @@ export function projectOmpSession(
   value: unknown,
   entries: readonly unknown[],
 ): SessionSnapshot {
-  const head = piStyleHeader(value);
+  const head = sessionHeader(value);
   if (!head) throw new Error("unsupported session format");
-  const project = piStyleProjection("omp", head);
+  const project = sessionProjection("omp", head);
   for (const entry of entries) project.add(entry);
   return project.finish();
 }
@@ -169,12 +167,7 @@ async function readHeader(
     value = object(JSON.parse(row.value));
     if (value.type !== "session") throw new Error("invalid OMP session header");
   }
-  if (harness === "codex") {
-    const head = codexHeader(value);
-    return head && { head, project: () => codexProjection(head) };
-  }
-  const head = piStyleHeader(value);
-  return head && { head, project: () => piStyleProjection(harness, head) };
+  return sessionHeader(value);
 }
 
 export async function readTranscriptHeader(
@@ -193,10 +186,7 @@ export async function readTranscriptHeader(
       ),
     );
     try {
-      const result = await readHeader(records, harness);
-      if (!result) return null;
-      const { sessionId, cwd } = result.head;
-      return { sessionId, cwd };
+      return await readHeader(records, harness);
     } finally {
       await records.return(undefined);
     }
@@ -219,15 +209,10 @@ export async function readTranscriptSnapshot(
       );
     // Raw tool results can make a log much larger than its searchable text.
     const records = lines(fd, Number(input.size));
-    const decoder = await readHeader(records, harness);
-    if (!decoder) throw new Error("unsupported session format");
-    const project = decoder.project();
-    let record = 0;
-    for await (const line of records) {
-      if (++record > TRANSCRIPT.maxEntries)
-        throw new Error("too many session entries");
-      project.add(JSON.parse(line), record);
-    }
+    const head = await readHeader(records, harness);
+    if (!head) throw new Error("unsupported session format");
+    const project = sessionProjection(harness, head);
+    for await (const line of records) project.add(JSON.parse(line));
     const after = await fd.stat({ bigint: true });
     if (
       input.size !== after.size ||

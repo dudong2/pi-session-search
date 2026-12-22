@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { QUERY, STORAGE } from "./constants.ts";
+import { QUERY, STORAGE, TOOL_OUTPUT } from "./constants.ts";
 import {
   type Scope,
   indexedScopes,
@@ -11,12 +11,20 @@ import {
   scopeIndexDirectory,
   transaction,
 } from "./projects.ts";
+import { redact } from "./redaction.ts";
 import { identifier, object } from "./session-contract.ts";
 import type {
   Role,
   SessionMessage,
   IndexSnapshot,
 } from "./session-contract.ts";
+import {
+  type OutputRef,
+  prepareToolOutput,
+  readToolOutput,
+  searchToolOutputs,
+  writeToolOutput,
+} from "./tool-outputs.ts";
 
 const schema = `
   CREATE TABLE IF NOT EXISTS sessions (
@@ -49,6 +57,22 @@ function forScope(state: string, scope: Scope, write: boolean) {
   return db;
 }
 
+export function indexToolOutput(
+  state: string,
+  scope: Scope,
+  input: Parameters<typeof prepareToolOutput>[0],
+) {
+  const location = parseScope(scope);
+  const output = prepareToolOutput(input);
+  const db = forScope(state, location, true);
+  if (!db) throw new Error("scope DB unavailable");
+  try {
+    return writeToolOutput(db, location, output);
+  } finally {
+    db.close();
+  }
+}
+
 function normalize(text: string): string {
   return text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
 }
@@ -66,26 +90,6 @@ function searchTokens(value: string): string[] {
     }
   }
   return tokens;
-}
-
-// An allowlist of message blocks is the primary privacy boundary; masking known
-// credential shapes in those public messages is deliberately conservative.
-function redact(value: string): string {
-  return value
-    .replace(
-      /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/gi,
-      "[REDACTED]",
-    )
-    .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "[REDACTED]")
-    .replace(
-      /\b(?:sk-|gh[pousr]_|github_pat_|glpat-|npm_|xox[baprs]-)[A-Za-z0-9_-]{12,}/g,
-      "[REDACTED]",
-    )
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{8,}/gi, "Bearer [REDACTED]")
-    .replace(
-      /(\b(?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"',;]+)/gi,
-      "$1[REDACTED]",
-    );
 }
 
 // The bulk operator can explicitly map historical folders to offline scopes.
@@ -230,7 +234,9 @@ function readRow(r: Record<string, SQLInputValue>): Row {
 }
 type Search = { mode: "search"; text: string; limit: number };
 type Around = { mode: "around"; ref: Ref; before: number; after: number };
-type Query = Search | Around;
+type OutputSearch = { mode: "output"; text: string; limit: number };
+type OutputRead = { mode: "output"; outputRef: OutputRef; offset: number };
+type Query = Search | Around | OutputSearch | OutputRead;
 
 function bounded(
   value: unknown,
@@ -252,7 +258,7 @@ function bounded(
 function parseQuery(input: unknown): Query {
   const q = object(input);
   if (
-    q.mode === "search" &&
+    (q.mode === "search" || q.mode === "output") &&
     Object.keys(q).every((key) => ["mode", "text", "limit"].includes(key))
   ) {
     if (
@@ -263,11 +269,10 @@ function parseQuery(input: unknown): Query {
       throw new Error(
         `search text must have 1 to ${QUERY.maxTextLength} characters`,
       );
-    return {
-      mode: "search",
-      text: q.text,
-      limit: bounded(q.limit, QUERY.defaultHits, 1, QUERY.maxHits),
-    };
+    const limit = bounded(q.limit, QUERY.defaultHits, 1, QUERY.maxHits);
+    return q.mode === "output"
+      ? { mode: "output", text: q.text.trim(), limit }
+      : { mode: "search", text: q.text, limit };
   }
   if (
     q.mode === "around" &&
@@ -294,7 +299,24 @@ function parseQuery(input: unknown): Query {
       after: bounded(q.after, QUERY.defaultContext, 0, QUERY.maxContext),
     };
   }
-  throw new Error("expected search or around without a project override");
+  if (
+    q.mode === "output" &&
+    Object.keys(q).every((key) => ["mode", "outputRef", "offset"].includes(key))
+  ) {
+    const ref = object(q.outputRef);
+    if (
+      !Object.keys(ref).every((key) => ["project", "scope", "id"].includes(key))
+    )
+      throw new Error("invalid output reference");
+    return {
+      mode: "output",
+      outputRef: { ...parseScope(ref), id: identifier(ref.id) },
+      offset: bounded(q.offset, 0, 0, TOOL_OUTPUT.maxBytes),
+    };
+  }
+  throw new Error(
+    "expected search, around, or output without a project override",
+  );
 }
 
 function reference(location: Scope, r: Row): Ref {
@@ -385,19 +407,30 @@ function around(db: DatabaseSync, q: Around) {
   };
 }
 
-function searchProjects(state: string, projects: Set<string>, query: Search) {
-  const hits: ReturnType<typeof search> = [];
+function collectScopeResults<T>(
+  state: string,
+  projects: Set<string>,
+  read: (db: DatabaseSync, scope: Scope) => T[],
+) {
+  const results: T[] = [];
   for (const project of projects) {
     for (const scope of indexedScopes(state, project)) {
       const db = forScope(state, scope, false);
       if (!db) continue;
       try {
-        hits.push(...search(db, scope, query));
+        results.push(...read(db, scope));
       } finally {
         db.close();
       }
     }
   }
+  return results;
+}
+
+function searchProjects(state: string, projects: Set<string>, query: Search) {
+  const hits = collectScopeResults(state, projects, (db, scope) =>
+    search(db, scope, query),
+  );
   // BM25 scores are local to each corpus. Merge by exactness and within-scope rank.
   hits.sort(
     (a, b) =>
@@ -432,6 +465,28 @@ export function queryProject(
       hits: searchProjects(state, allowed, q),
     };
   const notFound = { status: "not-found" as const, project };
+  if (q.mode === "output") {
+    if ("text" in q) {
+      const outputs = collectScopeResults(state, allowed, (db, scope) =>
+        searchToolOutputs(db, scope, q.text, q.limit),
+      );
+      outputs.sort((a, b) => b.at.localeCompare(a.at));
+      return {
+        status: "ok" as const,
+        project,
+        outputs: outputs.slice(0, q.limit),
+      };
+    }
+    if (!allowed.has(q.outputRef.project)) return notFound;
+    const db = forScope(state, q.outputRef, false);
+    if (!db) return notFound;
+    try {
+      const output = readToolOutput(db, q.outputRef, q.offset);
+      return output ? { status: "ok" as const, project, output } : notFound;
+    } finally {
+      db.close();
+    }
+  }
   if (!allowed.has(q.ref.project)) return notFound;
   const db = forScope(state, q.ref, false);
   if (!db) return notFound;

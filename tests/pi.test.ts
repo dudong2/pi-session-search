@@ -6,10 +6,12 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   createAgentSession,
+  createBashToolDefinition,
   DefaultResourceLoader,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import type { ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { ingestSession } from "./session-fixtures.ts";
 import {
   SCOPE_MARKER,
@@ -31,10 +33,14 @@ async function fixture(t: TestContext) {
   ].map((name) => join(dir, name)) as [string, string, string, string];
   await Promise.all([mkdir(cwd), mkdir(agentDir), mkdir(logs)]);
   const oldState = process.env.SESSION_SEARCH_STATE_DIR;
+  const oldUrl = process.env.SESSION_SEARCH_MCP_URL;
   process.env.SESSION_SEARCH_STATE_DIR = state;
+  delete process.env.SESSION_SEARCH_MCP_URL;
   t.after(() => {
     if (oldState === undefined) delete process.env.SESSION_SEARCH_STATE_DIR;
     else process.env.SESSION_SEARCH_STATE_DIR = oldState;
+    if (oldUrl === undefined) delete process.env.SESSION_SEARCH_MCP_URL;
+    else process.env.SESSION_SEARCH_MCP_URL = oldUrl;
   });
   const setup = async (sessionManager: SessionManager) => {
     const cwd = sessionManager.getCwd();
@@ -64,6 +70,11 @@ async function fixture(t: TestContext) {
     assert.ok(
       tool.promptGuidelines?.some((rule) =>
         rule.includes("Proactively use session_query"),
+      ),
+    );
+    assert.ok(
+      tool.promptGuidelines?.some((rule) =>
+        rule.includes("start with output and text"),
       ),
     );
     assert.equal(runner.getToolDefinition("hindsight_memory"), undefined);
@@ -211,6 +222,117 @@ test("real Pi loader indexes persisted sessions and drops old Hindsight context 
   });
   await transient.emit({ type: "agent_settled", aborted: false });
   assert.equal((await query("일회용문장")).hits.length, 0);
+});
+
+test("Pi replaces large shell output after it can be searched and read in pages", async (t) => {
+  const { cwd, logs, state, setup } = await fixture(t);
+  registerScope(state, { project: "foo", scope: "src" }, cwd);
+  const persisted = SessionManager.create(cwd, logs);
+  const { runner, tool } = await setup(persisted);
+  const output = `password=test-secret\n${"log output\n".repeat(1500)}FIND_THE_MIDDLE\n${"log output\n".repeat(1500)}DONE`;
+  const input = { command: "npm test" };
+  const bash = createBashToolDefinition(cwd, {
+    operations: {
+      async exec(_command, _cwd, { onData }) {
+        onData(Buffer.from(output));
+        return { exitCode: 0 };
+      },
+    },
+  });
+  const native = await bash.execute(
+    "large-result",
+    input,
+    undefined,
+    undefined,
+    runner.createToolContext("large-result", undefined),
+  );
+  if (native.details?.fullOutputPath) {
+    const spill = native.details.fullOutputPath;
+    t.after(() => rm(spill, { force: true }));
+  }
+  const event = {
+    type: "tool_result",
+    toolName: "bash",
+    toolCallId: "large-result",
+    input,
+    content: native.content,
+    structuredContent: native.structuredContent,
+    isError: native.isError ?? false,
+    details: native.details,
+  } satisfies ToolResultEvent;
+  const clipped = await runner.emitToolResult(event);
+  const first = clipped?.content?.[0];
+  assert.ok(first?.type === "text");
+  assert.match(first.text, /\[session-search output\]/);
+  assert.match(first.text, /password=\[REDACTED\]/);
+  assert.doesNotMatch(first.text, /test-secret|FIND_THE_MIDDLE/);
+  assert.match(first.text, /DONE$/);
+  assert.ok(first.text.length < 1200);
+  assert.ok(
+    clipped?.structuredContent && typeof clipped.structuredContent === "object",
+  );
+  assert.equal(Reflect.get(clipped.structuredContent, "output"), first.text);
+  assert.equal(Reflect.get(clipped.structuredContent, "truncated"), true);
+  assert.equal(Reflect.get(clipped.structuredContent, "exit_code"), 0);
+  const query = async (args: Record<string, unknown>) => {
+    const result = await tool.execute(
+      "query",
+      args,
+      undefined,
+      undefined,
+      runner.createToolContext("query", undefined),
+    );
+    const content = result.content[0];
+    assert.ok(content?.type === "text");
+    return JSON.parse(content.text);
+  };
+  const found = await query({ mode: "output", text: "find_the_middle" });
+  assert.equal(found.outputs.length, 1);
+  assert.equal(found.outputs[0].sessionId, persisted.getSessionId());
+  assert.match(found.outputs[0].excerpt, /FIND_THE_MIDDLE/);
+  assert.deepEqual(
+    (await query({ mode: "output", text: "test-secret" })).outputs,
+    [],
+  );
+  const outputRef = found.outputs[0].outputRef;
+  assert.match(first.text, new RegExp(outputRef.id));
+  const page = await query({ mode: "output", outputRef });
+  assert.match(page.output.text, /^password=\[REDACTED\]/);
+  assert.ok(page.output.nextOffset > 0);
+  const next = await query({
+    mode: "output",
+    outputRef,
+    offset: page.output.nextOffset,
+  });
+  assert.equal(next.output.offset, page.output.nextOffset);
+  const last = await query({
+    mode: "output",
+    outputRef,
+    offset: output.length - 100,
+  });
+  assert.match(last.output.text, /DONE$/);
+  assert.equal(last.output.nextOffset, null);
+  assert.equal(
+    await runner.emitToolResult({ ...event, isError: true }),
+    undefined,
+  );
+  assert.equal(
+    await runner.emitToolResult({ ...event, parentToolCallId: "parent" }),
+    undefined,
+  );
+  assert.equal(
+    await runner.emitToolResult({
+      ...event,
+      content: [{ type: "text", text: "small" }],
+    }),
+    undefined,
+  );
+  const { runner: ephemeral } = await setup(SessionManager.inMemory(cwd));
+  assert.equal(await ephemeral.emitToolResult(event), undefined);
+  await writeFile(join(state, "mcp.json"), JSON.stringify({ url: "invalid" }), {
+    mode: 0o600,
+  });
+  assert.equal(await runner.emitToolResult(event), undefined);
 });
 
 test("Pi reports an indexing failure once without leaking raw text and reports it again after recovery", async (t) => {

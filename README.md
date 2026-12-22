@@ -1,8 +1,19 @@
 # session-search
 
-프로젝트별 로컬 세션 검색 도구입니다. Pi, OMP, Codex가 같은 로컬 인덱스를 사용합니다.
+프로젝트별 로컬 세션 검색 도구입니다. Pi와 OMP가 같은 로컬 인덱스를 사용합니다.
 
 ## 설치
+
+macOS에서 Pi·OMP를 한 번에 연결하려면 저장소에서 아래 명령을 실행합니다.
+
+```sh
+npm ci && npm run build
+node dist/cli.js setup
+```
+
+`setup`은 설치된 에이전트를 찾아 연결하고, 공용 MCP 서버를 사용자 LaunchAgent로 시작합니다. 서버는 로그인할 때 자동으로 시작되며, 에이전트는 저장된 URL을 읽습니다. `setup --dry-run`은 설정할 경로를 보여주고, `setup --port 7340`은 공용 서버 포트를 바꿉니다. 같은 설치에서 `setup`을 다시 실행하면 설정을 갱신합니다. [macOS LaunchAgent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/DesigningDaemons.html)
+
+### 수동 설치
 
 Pi에서는 `pi install git:github.com/dudong2/session-search`로 설치합니다. 로컬 체크아웃을 바로 사용하려면 `pi -e /absolute/path/to/session-search/index.ts`로 로드합니다.
 
@@ -21,61 +32,30 @@ printf '%s\n' '{"mode":"search","text":"세션 검색"}' | session-search query
 
 새 폴더를 등록할 때는 프로젝트를 선택합니다. Pi, OMP, CLI는 폴더 이름을 바탕으로 `scope`를 자동으로 만들고, `.session-search.json`에 `{"project":"my-project","scope":"app"}`처럼 저장합니다. 두 키는 각각 1~64자의 소문자 ASCII·숫자·내부 하이픈으로 구성합니다. 직접 scope를 지정하려면 `project add PROJECT SCOPE [PATH]`를 사용합니다.
 
-Pi·OMP·Codex는 현재 폴더의 `.session-search.json`을 읽어 같은 인덱스를 사용합니다. 중첩 저장소에서는 그 저장소의 마커를 사용합니다. 폴더를 옮기거나 여러 체크아웃에서 같은 scope를 쓰려면 동일한 마커를 가져가세요. 세 에이전트에서 별도 등록 없이 기존 기록을 검색할 수 있습니다.
+Pi·OMP는 현재 폴더의 `.session-search.json`을 읽어 같은 인덱스를 사용합니다. 중첩 저장소에서는 그 저장소의 마커를 사용합니다. 폴더를 옮기거나 여러 체크아웃에서 같은 scope를 쓰려면 동일한 마커를 가져가세요. 두 에이전트에서 별도 등록 없이 기존 기록을 검색할 수 있습니다.
 
 Pi와 OMP는 종료된 턴을 해당 scope에 인덱싱합니다. 미등록 위치와 `--no-session`은 자동 저장하지 않고, OMP 하위 에이전트의 독립 로그도 자동 인덱싱하지 않습니다. Pi와 OMP 모델은 `session_query`로 필요한 과거 대화를 찾아봅니다. 기본 검색은 현재 프로젝트 전체이며, 다른 프로젝트는 CLI의 `query --project KEY` 또는 `/session-search-projects KEY ...`로 명시적으로 추가합니다. 슬래시 명령을 인자 없이 다시 실행하면 추가 프로젝트를 해제합니다. 결과의 `ref`에는 출처 `project`와 `scope`가 포함됩니다.
 
+### 큰 도구 출력
+
+등록된 Pi 세션에서 `session_query`를 사용할 수 있으면, 24 KiB 또는 300줄을 넘는 성공한 텍스트 결과를 SQLite에 저장한 뒤 다음 모델 요청에는 짧은 발췌와 조회용 참조를 넣습니다. 명령 출력은 Pi가 제공한 전체 텍스트를 우선 사용합니다. 결과 하나가 1 MiB를 넘거나 저장할 수 없으면 기존 응답을 전달합니다. 실패 응답, 중첩 도구 호출, 이미지, 형식을 보존해야 하는 구조화된 응답에는 기존 결과를 사용합니다.
+
+등록된 OMP 메인 세션은 기존 응답과 `local://` 조회를 그대로 사용합니다. OMP가 큰 텍스트를 세션 파일로 분리하면 최대 1 MiB의 원문을 복사해 Pi에서도 읽을 수 있게 합니다. 복사 가능한 원문이 없으면 24 KiB 또는 300줄을 넘는 텍스트 응답을 저장합니다. 조회 결과의 `harness`와 `isError`로 출처와 실패 여부를 확인할 수 있습니다.
+
+`session_query`의 `search`는 대화 메시지를 검색합니다. 과거 명령의 결과나 정확한 오류 문구가 필요하면 `{"mode":"output","text":"PASS"}`처럼 `output`을 사용합니다. `output`은 같은 SQLite의 `tool_outputs`에서 도구 이름이나 저장된 결과 본문에 검색어가 포함된 항목을 찾습니다. 발췌, 검색 결과 또는 compaction 요약에 `outputRef`가 있으면 그 참조로 바로 읽고, 필요한 경우 반환된 `nextOffset`을 `offset`으로 보냅니다. 출력에는 일반적인 비밀값 형식을 마스킹합니다. 저장한 출력은 7일 동안 조회할 수 있으며, 새 출력을 저장할 때 scope당 32 MiB를 넘는 오래된 출력부터 정리합니다.
+
 ## 공용 로컬 MCP 서버
 
-Pi·OMP·Codex의 조회와 저장을 한 서버로 모으려면 서버를 시작합니다.
+Pi·OMP의 조회와 저장을 한 서버로 모으려면 서버를 시작합니다.
 
 ```sh
 session-search mcp --http 7339
 export SESSION_SEARCH_MCP_URL=http://127.0.0.1:7339/mcp
 ```
 
-서버는 루프백 주소에서 실행되며, 서버의 `SESSION_SEARCH_STATE_DIR` 아래에 기록을 저장합니다. 에이전트 어댑터에는 같은 `SESSION_SEARCH_MCP_URL`을 전달합니다. 어댑터가 로컬 마커와 로그를 읽고 키와 공개 메시지를 전송하므로 서버에서 체크아웃 경로를 등록할 필요가 없습니다. OMP가 서버로 턴을 저장할 때는 종료 전에 전송을 마치기 위해 `curl`을 사용합니다. URL이 설정되지 않은 어댑터는 로컬 인덱스를 직접 사용합니다.
+서버는 루프백 주소에서 실행되며, 서버의 `SESSION_SEARCH_STATE_DIR` 아래에 기록을 저장합니다. `setup`으로 설치하면 에이전트가 같은 상태 디렉터리의 `mcp.json`을 읽습니다. 수동으로 URL을 지정하려면 `SESSION_SEARCH_MCP_URL`을 전달하세요. 어댑터가 로컬 마커와 로그를 읽고 키와 공개 메시지를 전송합니다. OMP가 서버로 턴을 저장할 때는 종료 전에 전송을 마치기 위해 `curl`을 사용합니다. 공유 서버 설정이 없는 어댑터는 로컬 인덱스를 직접 사용합니다.
 
-MCP 엔드포인트를 직접 연결할 수도 있습니다. `session_query`에는 마커의 `project`를 전달하고, `session_ingest`에는 `selection`의 `project`·`scope`와 경로를 뺀 `snapshot`을 전달합니다.
-
-## Codex 연결
-
-Codex에서 `session_query`가 현재 마커를 자동으로 읽게 하려면 stdio 어댑터를 추가합니다.
-
-```sh
-codex mcp add session_search -- /absolute/path/to/node /absolute/path/to/session-search/dist/cli.js mcp
-```
-
-공용 서버를 쓰는 경우 등록 명령의 `--` 앞에 `--env SESSION_SEARCH_MCP_URL=http://127.0.0.1:7339/mcp`를 추가합니다. 직접 연결을 선호하면 `codex mcp add session_search --url http://127.0.0.1:7339/mcp`를 사용할 수 있습니다.
-
-처음 연 폴더의 등록 안내와 턴 종료 시 인덱싱을 켜려면 `$CODEX_HOME/hooks.json`(기본 `~/.codex/hooks.json`)에 아래 두 훅을 추가합니다. 기존 훅은 유지하고, Codex를 다시 열어 `/hooks`에서 추가한 훅을 승인하세요. 공용 서버를 쓰는 경우 두 훅에도 같은 `SESSION_SEARCH_MCP_URL`을 전달합니다. [Codex 훅 문서](https://developers.openai.com/codex/hooks)
-
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "'/absolute/path/to/node' '/absolute/path/to/session-search/dist/cli.js' codex-start"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "'/absolute/path/to/node' '/absolute/path/to/session-search/dist/cli.js' codex-stop"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
+stdio 클라이언트는 프로젝트 폴더에서 `session-search mcp`를 실행해 해당 프로젝트를 조회할 수 있습니다. MCP 엔드포인트를 직접 연결할 수도 있습니다. `session_query`에는 마커의 `project`를 전달하고, `session_ingest`에는 `selection`의 `project`·`scope`와 경로를 뺀 `snapshot`을 전달합니다.
 
 ## 스냅샷 입력
 
@@ -101,7 +81,7 @@ codex mcp add session_search -- /absolute/path/to/node /absolute/path/to/session
 
 `ingest`는 전체 세션 스냅샷을 받습니다. 동일한 스냅샷은 재저장하지 않고, 수정 스냅샷은 추가·변경·삭제된 발언만 인덱스에 반영합니다. 원본 파일 삭제를 자동으로 감시하지는 않습니다. 특정 세션을 인덱스에서 비우려면 같은 하네스·세션 ID로 `messages: []`를 전달합니다. `query`는 실행 위치에서 프로젝트를 선택합니다. 검색 결과의 `ref`를 그대로 `{"mode":"around","ref":…,"before":2,"after":2}`에 전달하면 같은 갈래를 읽습니다. 분기점에서는 갈래를 임의 선택하지 않습니다.
 
-상태 기본 위치는 `$XDG_STATE_HOME/session-search` 또는 `~/.local/state/session-search`이며 `SESSION_SEARCH_STATE_DIR`로 바꿀 수 있습니다. scope별 SQLite 파일은 `projects/<project>/scopes/<scope>/sessions.sqlite`에 로컬 사용자 전용으로 저장됩니다. 머신을 옮길 때는 마커를 가져가고, 쓰기가 없는 상태에서 같은 상태 디렉터리 구조로 scope DB를 복사하세요. 원본 로그를 새로 인덱싱할 때 옛 절대 경로가 남아 있으면 `ingest --scope PROJECT/SCOPE --omp SESSION.jsonl`로 등록된 대상을 직접 지정할 수 있습니다. CLI를 같은 사용자 권한으로 실행할 수 있는 프로그램에 대한 OS 수준 샌드박스는 아닙니다. 원본 로그는 수정하지 않습니다. 공개 텍스트는 비밀값의 일반적인 형식을 마스킹하지만 모든 비밀을 탐지하는 보장은 없습니다. 내부 추론, 시스템·확장 메시지, 도구 인자·출력은 어댑터에서 제외합니다.
+상태 기본 위치는 `$XDG_STATE_HOME/session-search` 또는 `~/.local/state/session-search`이며 `SESSION_SEARCH_STATE_DIR`로 바꿀 수 있습니다. scope별 SQLite 파일은 `projects/<project>/scopes/<scope>/sessions.sqlite`에 로컬 사용자 전용으로 저장됩니다. 머신을 옮길 때는 마커를 가져가고, 쓰기가 없는 상태에서 같은 상태 디렉터리 구조로 scope DB를 복사하세요. 원본 로그를 새로 인덱싱할 때 옛 절대 경로가 남아 있으면 `ingest --scope PROJECT/SCOPE --omp SESSION.jsonl`로 등록된 대상을 직접 지정할 수 있습니다. CLI를 같은 사용자 권한으로 실행할 수 있는 프로그램에 대한 OS 수준 샌드박스는 아닙니다. 원본 로그는 수정하지 않습니다. 공개 텍스트는 비밀값의 일반적인 형식을 마스킹하지만 모든 비밀을 탐지하는 보장은 없습니다. 대화 스냅샷은 내부 추론, 시스템·확장 메시지, 도구 인자·출력을 제외합니다.
 
 ## 기존 설치에서 넘어오기
 
@@ -111,18 +91,16 @@ codex mcp add session_search -- /absolute/path/to/node /absolute/path/to/session
 
 옛 Pi Memory 카탈로그는 `project import-legacy /path/to/scope-catalog.json`으로 미리 봅니다. `--apply`는 새 프로젝트 연결과 마커를 검증한 뒤에 해당 `.pi-memory-scope.json`을 제거합니다.
 
-기존 프로젝트 단위 DB는 그대로 남깁니다. Pi, OMP, Codex 로그는 파일을 하나씩 고르지 않고 세션 디렉터리 전체를 대상으로 이관할 수 있습니다.
+기존 프로젝트 단위 DB는 그대로 남깁니다. Pi와 OMP 로그는 파일을 하나씩 고르지 않고 세션 디렉터리 전체를 대상으로 이관할 수 있습니다.
 
 ```sh
 session-search ingest --pi-dir "$HOME/.pi/agent/sessions"
 session-search ingest --pi-dir "$HOME/.pi/agent/sessions" --map mappings.json --apply
 session-search ingest --omp-dir "$HOME/.omp/agent/sessions"
 session-search ingest --omp-dir "$HOME/.omp/agent/sessions" --map mappings.json --apply
-session-search ingest --codex-dir "${CODEX_HOME:-$HOME/.codex}/sessions"
-session-search ingest --codex-dir "${CODEX_HOME:-$HOME/.codex}/sessions" --map mappings.json --apply
 ```
 
-OMP 일괄 가져오기는 기본 저장소의 메인 `.jsonl`만 읽고, 세션 아티팩트 아래 하위 에이전트·도구 저널은 제외합니다. Codex는 하위 에이전트와 부모 기록을 복사한 포크를 제외하며, 도중에 작업 디렉터리가 바뀐 로그는 가져오지 않습니다. 개별 로그는 `ingest --pi SESSION.jsonl`, `ingest --omp SESSION.jsonl`, `ingest --codex ROLLOUT.jsonl`로 가져올 수 있습니다. 압축 로그는 먼저 별도 폴더에 해제해야 합니다.
+OMP 일괄 가져오기는 기본 저장소의 메인 `.jsonl`만 읽고, 세션 아티팩트 아래 하위 에이전트·도구 저널은 제외합니다. 개별 로그는 `ingest --pi SESSION.jsonl` 또는 `ingest --omp SESSION.jsonl`로 가져올 수 있습니다. 압축 로그는 먼저 별도 폴더에 해제해야 합니다.
 
 미리보기의 `unmapped`에는 소속을 정해야 할 로그가 원래 `cwd`별로 표시됩니다. `mappings.json`은 `[{"cwd":"/old/checkout","project":"my-project","scope":"old-checkout"}]` 형태입니다. 원래 폴더의 마커가 우선이고, 마커가 없는 경로에서 여러 매핑이 일치하면 가장 구체적인 경로를 사용합니다. `pendingRegistration`에 표시된 기존 연결은 `project import-registered --apply`로 먼저 등록합니다.
 

@@ -93,7 +93,6 @@ test("OMP title slot and hidden records do not enter the searchable projection",
     sessionId: "shared-id",
     cwd,
   });
-  assert.equal(await readTranscriptHeader("codex", normal), null);
   const result = await readTranscriptSnapshot("omp", normal);
   assert.deepEqual(result, await readTranscriptSnapshot("omp", legacy));
   assert.equal(result.harness, "omp");
@@ -107,7 +106,7 @@ test("OMP title slot and hidden records do not enter the searchable projection",
   assert.doesNotMatch(JSON.stringify(result), new RegExp(secret));
 });
 
-test("OMP CLI indexes primary logs only and shares the scope index with Codex", (t) => {
+test("OMP CLI indexes primary logs only and shares the scope index with Pi", (t) => {
   const { cwd, logs, state } = fixture(t);
   registerScope(state, { project: "shared", scope: "src" }, cwd);
   const scoped = join(logs, "encoded-workdir");
@@ -139,7 +138,7 @@ test("OMP CLI indexes primary logs only and shares the scope index with Codex", 
   assert.equal(readFileSync(original, "utf8"), bytes);
   ingestSession(state, {
     version: 1,
-    harness: "codex",
+    harness: "pi",
     sessionId: "shared-id",
     cwd,
     messages: [
@@ -148,7 +147,7 @@ test("OMP CLI indexes primary logs only and shares the scope index with Codex", 
         parentId: null,
         role: "user",
         at,
-        text: "이전 설계에 대한 Codex 대화",
+        text: "이전 설계에 대한 Pi 대화",
       },
     ],
   });
@@ -156,7 +155,7 @@ test("OMP CLI indexes primary logs only and shares the scope index with Codex", 
   assert.ok("hits" in q && q.hits);
   assert.deepEqual(
     new Set(q.hits.map(({ ref }) => ref.harness)),
-    new Set(["codex", "omp"]),
+    new Set(["pi", "omp"]),
   );
   const ompHit = q.hits.find(
     ({ ref }) => ref.harness === "omp" && ref.messageId === "a",
@@ -173,11 +172,15 @@ test("OMP CLI indexes primary logs only and shares the scope index with Codex", 
 test("OMP hook remembers startup skips and only indexes settled persistent main turns", async (t) => {
   const { cwd, logs, state, dir } = fixture(t);
   const originalState = process.env.SESSION_SEARCH_STATE_DIR;
+  const originalUrl = process.env.SESSION_SEARCH_MCP_URL;
   process.env.SESSION_SEARCH_STATE_DIR = state;
+  delete process.env.SESSION_SEARCH_MCP_URL;
   t.after(() => {
     if (originalState === undefined)
       delete process.env.SESSION_SEARCH_STATE_DIR;
     else process.env.SESSION_SEARCH_STATE_DIR = originalState;
+    if (originalUrl === undefined) delete process.env.SESSION_SEARCH_MCP_URL;
+    else process.env.SESSION_SEARCH_MCP_URL = originalUrl;
   });
   registerScope(state, { project: "shared", scope: "src" }, cwd);
   const file = join(logs, "main.jsonl");
@@ -285,7 +288,7 @@ test("OMP hook remembers startup skips and only indexes settled persistent main 
   assert.ok(tool);
   assert.equal(tool.approval, "read");
   assert.equal(tool.loadMode, "essential");
-  assert.match(tool.description, /Proactively use session_query/);
+  assert.match(tool.description, /previous command result.*use output/);
 
   const args = { text: q.text, limit: 1, ref, before: 1, after: 1 };
   const execute = async (query: unknown) => {
@@ -307,4 +310,66 @@ test("OMP hook remembers startup skips and only indexes settled persistent main 
     execute({ ...args, mode: "search", project: "other" }),
     /without a project override/,
   );
+
+  const capture = handlers.get("tool_result") as (
+    event: unknown,
+    ctx: unknown,
+  ) => Promise<void>;
+  assert.ok(capture);
+  const artifact = join(logs, "1.log");
+  writeFileSync(artifact, `${"테스트 로그\n".repeat(320)}OMP_ARTIFACT_MATCH`);
+  const calls: string[] = [];
+  const context = ctx("main", file);
+  const captureContext = {
+    ...context,
+    sessionManager: {
+      ...context.sessionManager,
+      async getArtifactPath(id: string) {
+        calls.push(id);
+        return id === "1" ? artifact : null;
+      },
+    },
+  };
+  const largeResult = {
+    toolName: "bash",
+    isError: true,
+    content: [{ type: "text", text: "See local://1.log for full output" }],
+    details: { meta: { truncation: { artifactId: "1" } } },
+  };
+  assert.equal(await capture(largeResult, captureContext), undefined);
+  await capture({ ...largeResult, parentToolCallId: "nested" }, captureContext);
+  await capture(largeResult, ctx("sub", file));
+  await capture(largeResult, ctx("main"));
+  await capture(
+    {
+      ...largeResult,
+      details: { meta: { truncation: { artifactId: artifact } } },
+    },
+    captureContext,
+  );
+  await capture({ ...largeResult, details: undefined }, captureContext);
+  assert.deepEqual(calls, ["1"]);
+  const fromPi = join(dir, "pi-checkout");
+  mkdirSync(fromPi);
+  writeFileSync(
+    join(fromPi, SCOPE_MARKER),
+    readFileSync(join(cwd, SCOPE_MARKER)),
+  );
+  const query = { mode: "output", text: "OMP_ARTIFACT_MATCH" };
+  const captured = querySessions(state, fromPi, query);
+  assert.ok("outputs" in captured && captured.outputs);
+  assert.equal(captured.outputs.length, 1);
+  const [output] = captured.outputs;
+  assert.ok(output);
+  assert.equal(output.harness, "omp");
+  assert.equal(output.isError, true);
+  assert.equal(output.sessionId, header.id);
+  assert.deepEqual(await execute({ ...args, ...query }), captured);
+  const read = await execute({
+    ...args,
+    mode: "output",
+    outputRef: output.outputRef,
+  });
+  assert.match(read.output.text, /OMP_ARTIFACT_MATCH$/);
+  assert.doesNotMatch(read.output.text, /See local:\/\//);
 });

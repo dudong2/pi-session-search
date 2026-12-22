@@ -1,22 +1,37 @@
 import { spawnSync } from "node:child_process";
-import { basename } from "node:path";
-import { ENV, MCP } from "./constants.ts";
+import { basename, join } from "node:path";
+import { ENV, MCP, PROJECT, STORAGE, TOOL_OUTPUT } from "./constants.ts";
 import {
   type Scope,
   existingProjectMarker,
   listProjects,
   parseScope,
+  readMarker,
   registerProject,
   registerScope,
   resolveScope,
+  sameScope,
   writeProjectMarker,
 } from "./projects.ts";
-import { type SessionSnapshot, object } from "./session-contract.ts";
-import { indexScopeSnapshot, queryProject } from "./sessions.ts";
+import {
+  type SessionSnapshot,
+  identifier,
+  object,
+} from "./session-contract.ts";
+import {
+  indexScopeSnapshot,
+  indexToolOutput,
+  queryProject,
+} from "./sessions.ts";
+import type { prepareToolOutput } from "./tool-outputs.ts";
 
-function sharedUrl() {
-  const url = process.env[ENV.mcpUrl];
+function sharedUrl(state: string) {
+  const url =
+    process.env[ENV.mcpUrl] ??
+    readMarker(join(state, STORAGE.endpointSettings), PROJECT.maxMarkerBytes)
+      ?.marker.url;
   if (!url) return;
+  if (typeof url !== "string") throw new Error("invalid shared MCP URL");
   const endpoint = new URL(url);
   if (
     endpoint.protocol !== "http:" ||
@@ -96,7 +111,7 @@ export async function saveSession(
   snapshot: SessionSnapshot,
   options: { preserveExisting?: boolean } = {},
 ): Promise<ReturnType<typeof indexScopeSnapshot>> {
-  const url = sharedUrl();
+  const url = sharedUrl(state);
   if (!url) return indexScopeSnapshot(state, snapshot, selection, options);
   const data = object(
     await callShared(url, MCP.tools.ingest, {
@@ -121,7 +136,7 @@ export function saveSessionSync(
   selection: Scope,
   snapshot: SessionSnapshot,
 ) {
-  const url = sharedUrl();
+  const url = sharedUrl(state);
   if (!url) {
     indexScopeSnapshot(state, snapshot, selection);
     return;
@@ -157,6 +172,27 @@ export function saveSessionSync(
   mcpResult(JSON.parse(result.stdout));
 }
 
+export async function saveToolOutput(
+  state: string,
+  selection: Scope,
+  input: ReturnType<typeof prepareToolOutput>,
+) {
+  const url = sharedUrl(state);
+  if (!url) return indexToolOutput(state, selection, input);
+  const result = object(
+    await callShared(
+      url,
+      MCP.tools.saveOutput,
+      { selection: parseScope(selection), output: input },
+      AbortSignal.timeout(TOOL_OUTPUT.writeTimeoutMs),
+    ),
+  );
+  const scope = parseScope(result);
+  if (!sameScope(scope, selection))
+    throw new Error("unexpected tool output scope");
+  return { ...scope, id: identifier(result.id) };
+}
+
 export async function searchWorkspace(
   state: string,
   cwd: string,
@@ -168,7 +204,7 @@ export async function searchWorkspace(
   const scope = resolveScope(cwd);
   if (!scope) return { status: "unregistered" as const };
   const { project } = scope;
-  const url = sharedUrl();
+  const url = sharedUrl(state);
   return url
     ? callShared(
         url,
@@ -182,7 +218,7 @@ export async function searchWorkspace(
 export async function listAvailableProjects(
   state: string,
 ): Promise<ReturnType<typeof listProjects>> {
-  const url = sharedUrl();
+  const url = sharedUrl(state);
   if (!url) return listProjects(state);
   const result = await callShared(url, MCP.tools.projects, {});
   if (!Array.isArray(result))
@@ -195,7 +231,7 @@ export async function setupProject(
   project: string,
   root: string,
 ) {
-  const url = sharedUrl();
+  const url = sharedUrl(state);
   if (!url) return registerProject(state, project, root);
   const existing = existingProjectMarker(root, project);
   if (existing) return writeProjectMarker(root, existing);
@@ -209,7 +245,7 @@ export async function setupProject(
 }
 
 export async function setupScope(state: string, scope: Scope, root: string) {
-  const url = sharedUrl();
+  const url = sharedUrl(state);
   if (!url) return registerScope(state, scope, root);
   const binding = writeProjectMarker(root, scope);
   await callShared(url, MCP.tools.allocateScope, parseScope(binding));

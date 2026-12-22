@@ -12,21 +12,28 @@ import {
   PROJECT,
   QUERY,
   SNAPSHOT,
+  TOOL_OUTPUT,
+  TRANSCRIPT,
 } from "./constants.ts";
 import { allocateScope, listProjects } from "./projects.ts";
-import { queryFields } from "./query-parameters.ts";
+import { queryDescription, queryFields } from "./query-parameters.ts";
 import { parseIndexSnapshot } from "./session-contract.ts";
-import { indexScopeSnapshot, queryProject } from "./sessions.ts";
+import {
+  indexScopeSnapshot,
+  indexToolOutput,
+  queryProject,
+} from "./sessions.ts";
 import { searchWorkspace } from "./shared-index.ts";
 
 const query = z.strictObject(
   queryFields<z.ZodType>(
     {
-      String: ({ minLength, maxLength }) =>
-        z.string().min(minLength).max(maxLength),
-      Integer: ({ minimum, maximum }) =>
-        z.number().int().min(minimum).max(maximum),
-      Object: (fields) => z.strictObject(fields),
+      String: ({ minLength, maxLength, description }) =>
+        z.string().min(minLength).max(maxLength).meta({ description }),
+      Integer: ({ minimum, maximum, description }) =>
+        z.number().int().min(minimum).max(maximum).meta({ description }),
+      Object: (fields, { description }) =>
+        z.strictObject(fields).meta({ description }),
       Optional: (schema) => schema.optional(),
     },
     z.enum(QUERY.modes),
@@ -50,7 +57,7 @@ function createServerTools(state: string) {
   server.registerTool(
     MCP.tools.query,
     {
-      description: `Search a project from its ${PROJECT.marker} marker. Use search with text, or around with a ref returned by search.`,
+      description: queryDescription,
       inputSchema: query.extend({
         project: projectKey,
         additionalProjects: z
@@ -62,6 +69,26 @@ function createServerTools(state: string) {
     },
     ({ project, additionalProjects, ...input }) =>
       result(queryProject(state, project, input, additionalProjects)),
+  );
+  server.registerTool(
+    MCP.tools.saveOutput,
+    {
+      description:
+        "Store a large tool result for bounded retrieval. Used by session-search adapters.",
+      inputSchema: z.strictObject({
+        selection,
+        output: z.strictObject({
+          sessionId: z.string().max(MAX_IDENTIFIER_LENGTH),
+          tool: z.string().max(MAX_IDENTIFIER_LENGTH),
+          text: z.string().min(1).max(TOOL_OUTPUT.maxBytes),
+          harness: z.enum(TRANSCRIPT.harnesses).optional(),
+          isError: z.boolean().optional(),
+        }),
+      }),
+      annotations: { openWorldHint: false },
+    },
+    ({ selection, output }) =>
+      result(indexToolOutput(state, selection, output)),
   );
   server.registerTool(
     MCP.tools.ingest,
@@ -123,7 +150,7 @@ export function serveSessionSearch(state: string, cwd: string) {
     server.registerTool(
       MCP.tools.query,
       {
-        description: `Search local session history in the project selected by ${PROJECT.marker}. Use search with text, or around with a ref returned by search.`,
+        description: queryDescription,
         inputSchema: query,
         annotations: { readOnlyHint: true, openWorldHint: false },
       },
