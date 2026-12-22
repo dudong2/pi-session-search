@@ -1,32 +1,34 @@
 import { spawnSync } from "node:child_process";
 import { basename } from "node:path";
+import { ENV, MCP } from "./constants.ts";
 import {
   type Scope,
+  existingProjectMarker,
   listProjects,
   parseScope,
-  readScopeMarker,
   registerProject,
   registerScope,
+  resolveScope,
   writeProjectMarker,
 } from "./projects.ts";
 import { type SessionSnapshot, object } from "./session-contract.ts";
 import { indexScopeSnapshot, queryProject } from "./sessions.ts";
 
 function sharedUrl() {
-  const url = process.env.SESSION_SEARCH_MCP_URL;
+  const url = process.env[ENV.mcpUrl];
   if (!url) return;
   const endpoint = new URL(url);
   if (
     endpoint.protocol !== "http:" ||
-    endpoint.hostname !== "127.0.0.1" ||
-    endpoint.pathname !== "/mcp" ||
+    endpoint.hostname !== MCP.host ||
+    endpoint.pathname !== MCP.path ||
     endpoint.username ||
     endpoint.password ||
     endpoint.search ||
     endpoint.hash
   )
     throw new Error(
-      "SESSION_SEARCH_MCP_URL must point to http://127.0.0.1:PORT/mcp",
+      `${ENV.mcpUrl} must point to http://${MCP.host}:PORT${MCP.path}`,
     );
   return endpoint.href;
 }
@@ -34,10 +36,12 @@ function sharedUrl() {
 const headers = {
   "content-type": "application/json",
   accept: "application/json, text/event-stream",
-  "mcp-protocol-version": "2025-11-25",
+  "mcp-protocol-version": MCP.protocolVersion,
 };
 
-function mcpRequest(name: string, args: object) {
+type McpTool = (typeof MCP.tools)[keyof typeof MCP.tools];
+
+function mcpRequest(name: McpTool, args: object) {
   return JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
@@ -59,11 +63,11 @@ function mcpResult(input: unknown): unknown {
 
 async function callShared(
   url: string,
-  name: string,
+  name: McpTool,
   args: object,
   signal?: AbortSignal,
 ) {
-  const timeout = AbortSignal.timeout(10_000);
+  const timeout = AbortSignal.timeout(MCP.requestTimeoutMs);
   const response = await fetch(url, {
     method: "POST",
     headers,
@@ -95,7 +99,7 @@ export async function saveSession(
   const url = sharedUrl();
   if (!url) return indexScopeSnapshot(state, snapshot, selection, options);
   const data = object(
-    await callShared(url, "session_ingest", {
+    await callShared(url, MCP.tools.ingest, {
       ...indexArgs(selection, snapshot),
       preserveExisting: options.preserveExisting,
     }),
@@ -118,7 +122,10 @@ export function saveSessionSync(
   snapshot: SessionSnapshot,
 ) {
   const url = sharedUrl();
-  if (!url) return indexScopeSnapshot(state, snapshot, selection);
+  if (!url) {
+    indexScopeSnapshot(state, snapshot, selection);
+    return;
+  }
   // OMP can exit as soon as its final hook returns.
   const result = spawnSync(
     "curl",
@@ -128,7 +135,7 @@ export function saveSessionSync(
       "--show-error",
       "--fail",
       "--max-time",
-      "10",
+      String(MCP.requestTimeoutMs / 1000),
       "--noproxy",
       "*",
       ...Object.entries(headers).flatMap(([key, value]) => [
@@ -140,41 +147,44 @@ export function saveSessionSync(
       url,
     ],
     {
-      input: mcpRequest("session_ingest", indexArgs(selection, snapshot)),
+      input: mcpRequest(MCP.tools.ingest, indexArgs(selection, snapshot)),
       encoding: "utf8",
-      timeout: 11_000,
+      timeout: MCP.requestTimeoutMs + MCP.curlExitGraceMs,
     },
   );
   if (result.status !== 0)
     throw new Error("could not write to shared session-search MCP via curl");
-  return mcpResult(JSON.parse(result.stdout));
+  mcpResult(JSON.parse(result.stdout));
 }
 
-export async function searchProject(
+export async function searchWorkspace(
   state: string,
-  project: string,
+  cwd: string,
   input: unknown,
   additionalProjects: readonly string[] = [],
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
+  const scope = resolveScope(cwd);
+  if (!scope) return { status: "unregistered" as const };
+  const { project } = scope;
   const url = sharedUrl();
   return url
     ? callShared(
         url,
-        "session_query",
+        MCP.tools.query,
         { ...object(input), project, additionalProjects },
         signal,
       )
     : queryProject(state, project, input, additionalProjects);
 }
 
-export async function searchProjects(
+export async function listAvailableProjects(
   state: string,
 ): Promise<ReturnType<typeof listProjects>> {
   const url = sharedUrl();
   if (!url) return listProjects(state);
-  const result = await callShared(url, "session_projects", {});
+  const result = await callShared(url, MCP.tools.projects, {});
   if (!Array.isArray(result))
     throw new Error("invalid shared session-search project list");
   return result;
@@ -187,16 +197,10 @@ export async function setupProject(
 ) {
   const url = sharedUrl();
   if (!url) return registerProject(state, project, root);
-  const existing = readScopeMarker(root);
-  if (existing) {
-    if ("disabled" in existing || existing.project !== project)
-      throw new Error(
-        "the existing .session-search.json conflicts with the selected project",
-      );
-    return writeProjectMarker(root, existing);
-  }
+  const existing = existingProjectMarker(root, project);
+  if (existing) return writeProjectMarker(root, existing);
   const scope = parseScope(
-    await callShared(url, "session_allocate_scope", {
+    await callShared(url, MCP.tools.allocateScope, {
       project,
       hint: basename(root),
     }),
@@ -208,6 +212,6 @@ export async function setupScope(state: string, scope: Scope, root: string) {
   const url = sharedUrl();
   if (!url) return registerScope(state, scope, root);
   const binding = writeProjectMarker(root, scope);
-  await callShared(url, "session_allocate_scope", parseScope(binding));
+  await callShared(url, MCP.tools.allocateScope, parseScope(binding));
   return binding;
 }

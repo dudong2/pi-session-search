@@ -1,0 +1,87 @@
+export const KIB = 1024;
+export const MIB = KIB * KIB;
+
+export const APP_NAME = "session-search";
+
+export const ENV = {
+  stateDirectory: "SESSION_SEARCH_STATE_DIR",
+  xdgStateHome: "XDG_STATE_HOME",
+  mcpUrl: "SESSION_SEARCH_MCP_URL",
+} as const;
+
+export const MCP = {
+  host: "127.0.0.1",
+  port: 7339,
+  maxPort: 65535,
+  path: "/mcp",
+  protocolVersion: "2025-11-25",
+  serverVersion: "1.0.0",
+  requestTimeoutMs: 10_000,
+  curlExitGraceMs: 1_000,
+  // JSON escaping can use up to six bytes per byte of searchable text.
+  maxBodyBytes: 224 * MIB,
+  tools: {
+    query: "session_query",
+    ingest: "session_ingest",
+    projects: "session_projects",
+    allocateScope: "session_allocate_scope",
+  },
+} as const;
+
+export const QUERY = {
+  maxTextLength: 300,
+  defaultHits: 8,
+  maxHits: 20,
+  defaultContext: 2,
+  maxContext: 6,
+  maxAdditionalProjects: 20,
+  maxTokens: 40,
+  excerptLength: 480,
+  excerptLead: 100,
+  maxContextTextLength: 3500,
+  projectsCommand: "session-search-projects",
+} as const;
+
+export const TRANSCRIPT = {
+  harnesses: ["pi", "omp", "codex"],
+  maxLogBytes: 512 * MIB,
+  maxRecordBytes: 16 * MIB,
+  maxHeaderBytes: 64 * KIB,
+  maxEntries: 500_000,
+  readChunkBytes: 64 * KIB,
+} as const;
+
+export const SNAPSHOT = {
+  version: 1,
+  maxTextBytes: 32 * MIB,
+  maxMessages: 50_000,
+} as const;
+
+export const MAX_IDENTIFIER_LENGTH = 160;
+export const MAX_CWD_LENGTH = 4096;
+export const MAX_STDIN_BYTES = 32 * MIB;
+
+export const PROJECT = {
+  marker: ".session-search.json",
+  maxMarkerBytes: 4 * KIB,
+  legacyMarker: ".pi-memory-scope.json",
+  maxLegacyMarkerBytes: 16 * KIB,
+  maxKeyLength: 64,
+  maxScopeHintLength: 255,
+  defaultKey: "project",
+  defaultScope: "checkout",
+  maxMappingBytes: MIB,
+  maxMappings: 4096,
+} as const;
+
+export const STORAGE = {
+  scopeCatalog: "scopes.sqlite",
+  legacyCatalog: "projects.sqlite",
+  sessionsDatabase: "sessions.sqlite",
+  projectsDirectory: "projects",
+  scopesDirectory: "scopes",
+  busyTimeoutMs: 500,
+  nonOwnerModeMask: 0o077,
+  fileMode: 0o600,
+  directoryMode: 0o700,
+} as const;

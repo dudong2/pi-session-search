@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, opendir } from "node:fs/promises";
 import { isAbsolute, join, posix, win32 } from "node:path";
+import { MAX_CWD_LENGTH, PROJECT } from "./constants.ts";
 import { importRegistered } from "./migration.ts";
 import {
   type Scope,
   directory,
+  matchesScope,
   parseScope,
   resolveScope,
-  sameScope,
   scopeRoots,
 } from "./projects.ts";
 import { object, type SessionSnapshot } from "./session-contract.ts";
@@ -42,7 +43,11 @@ type BulkResult = {
 };
 
 function historicalPath(value: unknown): string {
-  if (typeof value !== "string" || value.length > 4096 || value.includes("\0"))
+  if (
+    typeof value !== "string" ||
+    value.length > MAX_CWD_LENGTH ||
+    value.includes("\0")
+  )
     throw new Error("invalid historical cwd");
   if (value.startsWith("/"))
     return posix.normalize(value).replace(/\/$/, "") || "/";
@@ -53,7 +58,7 @@ function historicalPath(value: unknown): string {
 
 async function readMappings(path: string | undefined): Promise<Mapping[]> {
   if (path === undefined) return [];
-  const limit = 1024 * 1024;
+  const limit = PROJECT.maxMappingBytes;
   const fd = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   let input: unknown;
   try {
@@ -77,7 +82,7 @@ async function readMappings(path: string | undefined): Promise<Mapping[]> {
   } finally {
     await fd.close();
   }
-  if (!Array.isArray(input) || input.length > 4096)
+  if (!Array.isArray(input) || input.length > PROJECT.maxMappings)
     throw new Error("expected an array of cwd/project/scope mappings");
   const mappings = new Map<string, Scope>();
   for (const value of input) {
@@ -188,11 +193,11 @@ async function applyCandidates(
       const snapshot = await readCandidate(harness, candidate);
       if (snapshotDigest(snapshot) !== digests.get(candidate.path))
         throw new Error("session changed");
-      if (candidate.route.source === "registered") {
-        const current = resolveScope(snapshot.cwd);
-        if (!current || !sameScope(current, candidate.route.target))
-          throw new Error("scope changed");
-      }
+      if (
+        candidate.route.source === "registered" &&
+        !matchesScope(snapshot.cwd, candidate.route.target)
+      )
+        throw new Error("scope changed");
       reason = "scope-index-write-failed";
       const result = await saveSession(
         state,

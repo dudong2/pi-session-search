@@ -1,22 +1,19 @@
 import { constants } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { codexHeader, codexProjection } from "./codex-log.ts";
+import { KIB, MAX_CWD_LENGTH, MIB, SNAPSHOT, TRANSCRIPT } from "./constants.ts";
 import {
-  MAX_SNAPSHOT_MESSAGES,
-  MAX_SNAPSHOT_TEXT_BYTES,
+  checkSnapshotMessageCount,
+  checkSnapshotTextSize,
   type SessionSnapshot,
   identifier,
   object,
   parseSnapshot,
 } from "./session-contract.ts";
 
-const MAX_LOG = 512 * 1024 * 1024;
-const MAX_LINE = 16 * 1024 * 1024;
-const MAX_HEADER = 64 * 1024;
-const MAX_ENTRIES = 500_000;
 const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
-export type TranscriptHarness = "pi" | "omp" | "codex";
+export type TranscriptHarness = (typeof TRANSCRIPT.harnesses)[number];
 export type TranscriptHeader = { sessionId: string; cwd: string };
 type PiStyleHarness = Exclude<TranscriptHarness, "codex">;
 
@@ -25,7 +22,7 @@ function piStyleHeader(value: unknown): TranscriptHeader | null {
   if (h.type !== "session") return null;
   if (h.version !== 2 && h.version !== 3)
     throw new Error("unsupported session version");
-  if (typeof h.cwd !== "string" || h.cwd.length > 4096)
+  if (typeof h.cwd !== "string" || h.cwd.length > MAX_CWD_LENGTH)
     throw new Error("invalid session cwd");
   return { sessionId: identifier(h.id), cwd: h.cwd };
 }
@@ -52,7 +49,7 @@ function piStyleProjection(harness: PiStyleHarness, head: TranscriptHeader) {
   let bytes = 0;
   return {
     add(value: unknown) {
-      if (++entryCount > MAX_ENTRIES)
+      if (++entryCount > TRANSCRIPT.maxEntries)
         throw new Error("too many session entries");
       const e = object(value);
       if (!Object.hasOwn(e, "id")) return;
@@ -74,12 +71,8 @@ function piStyleProjection(harness: PiStyleHarness, head: TranscriptHeader) {
           const text = visibleText(m.content);
           if (text.trim()) {
             bytes += Buffer.byteLength(text);
-            if (bytes > MAX_SNAPSHOT_TEXT_BYTES)
-              throw new Error("searchable session text exceeds 32 MiB");
-            if (messages.length >= MAX_SNAPSHOT_MESSAGES)
-              throw new Error(
-                "too many searchable session messages (limit: 50000)",
-              );
+            checkSnapshotTextSize(bytes);
+            checkSnapshotMessageCount(messages.length + 1);
             messages.push({
               id,
               parentId,
@@ -94,7 +87,12 @@ function piStyleProjection(harness: PiStyleHarness, head: TranscriptHeader) {
       visible.set(id, retained ? id : parentId);
     },
     finish() {
-      return parseSnapshot({ version: 1, harness, ...head, messages });
+      return parseSnapshot({
+        version: SNAPSHOT.version,
+        harness,
+        ...head,
+        messages,
+      });
     },
   };
 }
@@ -116,7 +114,9 @@ async function* lines(fd: FileHandle, size: number) {
   let bytes = 0;
   let first = true;
   while (offset < size) {
-    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, size - offset));
+    const chunk = Buffer.allocUnsafe(
+      Math.min(TRANSCRIPT.readChunkBytes, size - offset),
+    );
     const { bytesRead } = await fd.read(chunk, 0, chunk.length, offset);
     if (!bytesRead) throw new Error("session log changed while reading; retry");
     offset += bytesRead;
@@ -125,11 +125,13 @@ async function* lines(fd: FileHandle, size: number) {
       const newline = chunk.indexOf(10, start);
       const end = newline >= start && newline < bytesRead ? newline : bytesRead;
       bytes += end - start;
-      if (bytes > (first ? MAX_HEADER : MAX_LINE))
+      if (
+        bytes > (first ? TRANSCRIPT.maxHeaderBytes : TRANSCRIPT.maxRecordBytes)
+      )
         throw new Error(
           first
-            ? "session header exceeds 64 KiB"
-            : "session record exceeds 16 MiB",
+            ? `session header exceeds ${TRANSCRIPT.maxHeaderBytes / KIB} KiB`
+            : `session record exceeds ${TRANSCRIPT.maxRecordBytes / MIB} MiB`,
         );
       if (end > start) parts.push(chunk.subarray(start, end));
       if (end < bytesRead) {
@@ -162,7 +164,7 @@ async function readHeader(
     if (value.v !== 1 || typeof value.pad !== "string")
       throw new Error("invalid OMP title slot");
     row = await records.next();
-    if (row.done || Buffer.byteLength(row.value) > MAX_HEADER)
+    if (row.done || Buffer.byteLength(row.value) > TRANSCRIPT.maxHeaderBytes)
       throw new Error("missing or oversized OMP session header");
     value = object(JSON.parse(row.value));
     if (value.type !== "session") throw new Error("invalid OMP session header");
@@ -185,7 +187,10 @@ export async function readTranscriptHeader(
     if (!stat.isFile()) throw new Error("invalid session log");
     const records = lines(
       fd,
-      Math.min(stat.size, (harness === "omp" ? 2 : 1) * (MAX_HEADER + 1)),
+      Math.min(
+        stat.size,
+        (harness === "omp" ? 2 : 1) * (TRANSCRIPT.maxHeaderBytes + 1),
+      ),
     );
     try {
       const result = await readHeader(records, harness);
@@ -208,8 +213,10 @@ export async function readTranscriptSnapshot(
   try {
     const input = await fd.stat({ bigint: true });
     if (!input.isFile()) throw new Error("session log is not a regular file");
-    if (input.size > MAX_LOG)
-      throw new Error("raw session log exceeds 512 MiB");
+    if (input.size > TRANSCRIPT.maxLogBytes)
+      throw new Error(
+        `raw session log exceeds ${TRANSCRIPT.maxLogBytes / MIB} MiB`,
+      );
     // Raw tool results can make a log much larger than its searchable text.
     const records = lines(fd, Number(input.size));
     const decoder = await readHeader(records, harness);
@@ -217,7 +224,8 @@ export async function readTranscriptSnapshot(
     const project = decoder.project();
     let record = 0;
     for await (const line of records) {
-      if (++record > MAX_ENTRIES) throw new Error("too many session entries");
+      if (++record > TRANSCRIPT.maxEntries)
+        throw new Error("too many session entries");
       project.add(JSON.parse(line), record);
     }
     const after = await fd.stat({ bigint: true });

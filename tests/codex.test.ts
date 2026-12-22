@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCOPE_MARKER, registerScope } from "../src/projects.ts";
-import { ingestSession, querySessions } from "../src/sessions.ts";
+import { ingestSession, querySessions } from "./session-fixtures.ts";
 import { saveSession, saveSessionSync } from "../src/shared-index.ts";
 import { readTranscriptSnapshot } from "../src/transcript-log.ts";
 

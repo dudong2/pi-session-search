@@ -1,6 +1,15 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import { stdin } from "node:process";
+import {
+  APP_NAME,
+  MAX_STDIN_BYTES,
+  MCP,
+  MIB,
+  PROJECT,
+  SNAPSHOT,
+  TRANSCRIPT,
+} from "./constants.ts";
 import { importLegacy, importRegistered } from "./migration.ts";
 import {
   type Scope,
@@ -15,8 +24,8 @@ import {
 import { parseSnapshot } from "./session-contract.ts";
 import {
   saveSession,
-  searchProject,
-  searchProjects,
+  listAvailableProjects,
+  searchWorkspace,
   setupProject,
   setupScope,
 } from "./shared-index.ts";
@@ -26,26 +35,24 @@ import {
   readTranscriptSnapshot,
 } from "./transcript-log.ts";
 
-const help = `session-search ingest [--pi SESSION.jsonl | --omp SESSION.jsonl | --codex ROLLOUT.jsonl] [--scope PROJECT/SCOPE]
-  Reads a v1 snapshot on stdin without a transcript flag. --scope sets the logical destination.
-session-search ingest (--pi-dir | --omp-dir | --codex-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
+const help = `${APP_NAME} ingest [--pi SESSION.jsonl | --omp SESSION.jsonl | --codex ROLLOUT.jsonl] [--scope PROJECT/SCOPE]
+  Reads a v${SNAPSHOT.version} snapshot on stdin without a transcript flag. --scope sets the logical destination.
+${APP_NAME} ingest (--pi-dir | --omp-dir | --codex-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
   Preview by default. --apply requires every selected session to be mapped and readable.
   OMP directory imports read main sessions, not nested subagents or tool journals.
-session-search codex-start | codex-stop    # Codex hook JSON on stdin
-session-search mcp                         # Current project's session_query over stdio
-session-search mcp --http [PORT]           # Shared server on 127.0.0.1 (default: 7339)
-session-search query [--project KEY]...   # query JSON on stdin; add projects explicitly
-session-search project list
-session-search project add PROJECT [--path PATH]  # allocate a scope for a new folder
-session-search project add PROJECT SCOPE [PATH]
-session-search project restore [PATH]     # add an existing marker's keys to the local project list
-session-search project skip [PATH]
-session-search project import-registered [--apply]
-session-search project import-legacy CATALOG.json [--apply]
+${APP_NAME} codex-start | codex-stop    # Codex hook JSON on stdin
+${APP_NAME} mcp                         # Current project's ${MCP.tools.query} over stdio
+${APP_NAME} mcp --http [PORT]           # Shared server on ${MCP.host} (default: ${MCP.port})
+${APP_NAME} query [--project KEY]...   # query JSON on stdin; add projects explicitly
+${APP_NAME} project list
+${APP_NAME} project add PROJECT [--path PATH]  # allocate a scope for a new folder
+${APP_NAME} project add PROJECT SCOPE [PATH]
+${APP_NAME} project restore [PATH]     # add an existing marker's keys to the local project list
+${APP_NAME} project skip [PATH]
+${APP_NAME} project import-registered [--apply]
+${APP_NAME} project import-legacy CATALOG.json [--apply]
   Both preview by default. --apply registers roots without moving indexes or importing logs.
-  Legacy --apply also removes verified .pi-memory-scope.json files.`;
-
-const MAX_STDIN_BYTES = 32 * 1024 * 1024;
+  Legacy --apply also removes verified ${PROJECT.legacyMarker} files.`;
 
 async function readInput(): Promise<unknown> {
   const buffers: Buffer[] = [];
@@ -54,7 +61,7 @@ async function readInput(): Promise<unknown> {
     const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
     bytes += buf.length;
     if (bytes > MAX_STDIN_BYTES)
-      throw new Error("JSON on stdin exceeds 32 MiB");
+      throw new Error(`JSON on stdin exceeds ${MAX_STDIN_BYTES / MIB} MiB`);
     buffers.push(buf);
   }
   return JSON.parse(Buffer.concat(buffers).toString("utf8"));
@@ -93,10 +100,8 @@ async function ingestDirectory(
   return report;
 }
 
-const transcriptHarnesses = ["pi", "omp", "codex"] as const;
-
 async function ingest(state: string, args: string[]) {
-  const bulk = transcriptHarnesses.find((h) => args[0] === `--${h}-dir`);
+  const bulk = TRANSCRIPT.harnesses.find((h) => args[0] === `--${h}-dir`);
   if (bulk) return ingestDirectory(bulk, state, args.slice(1));
   let file: { path: string; harness: TranscriptHarness } | undefined;
   let target: Scope | undefined;
@@ -104,7 +109,7 @@ async function ingest(state: string, args: string[]) {
     const value = args[i + 1];
     if (!value || value.startsWith("--")) return usage();
     const flag = args[i];
-    const harness = transcriptHarnesses.find((h) => flag === `--${h}`);
+    const harness = TRANSCRIPT.harnesses.find((h) => flag === `--${h}`);
     if (harness && file === undefined) {
       file = { path: value, harness };
     } else if (flag === "--scope" && target === undefined) {
@@ -129,7 +134,7 @@ async function run(args: string[]) {
     const { onCodexStart } = await import("./codex.ts");
     return onCodexStart(await readInput(), [
       process.execPath,
-      process.argv[1] ?? "session-search",
+      process.argv[1] ?? APP_NAME,
     ]);
   }
   if (command === "ingest") return ingest(state, args.slice(1));
@@ -144,8 +149,8 @@ async function run(args: string[]) {
   }
   if (command === "mcp" && action === "--http" && args.length <= 3) {
     if (value !== undefined && !/^\d{1,5}$/.test(value)) return usage();
-    const port = Number(value ?? 7339);
-    if (port > 65535) return usage();
+    const port = Number(value ?? MCP.port);
+    if (port > MCP.maxPort) return usage();
     const { serveSharedSessionSearch } = await import("./mcp.ts");
     serveSharedSessionSearch(state, port);
     return;
@@ -156,14 +161,11 @@ async function run(args: string[]) {
       if (args[i] !== "--project" || !args[i + 1]) return usage();
       projects.push(key(args[i + 1]));
     }
-    const input = await readInput();
-    const binding = resolveScope(process.cwd());
-    return binding
-      ? searchProject(state, binding.project, input, projects)
-      : { status: "unregistered" };
+    return searchWorkspace(state, process.cwd(), await readInput(), projects);
   }
   if (command === "project") {
-    if (action === "list" && args.length === 2) return searchProjects(state);
+    if (action === "list" && args.length === 2)
+      return listAvailableProjects(state);
     if (action === "add" && value) {
       if (args.length === 3)
         return setupProject(state, value, suggestedProjectRoot(process.cwd()));
@@ -185,7 +187,7 @@ async function run(args: string[]) {
     if (action === "restore" && args.length <= 3) {
       const root = suggestedProjectRoot(resolve(value ?? "."));
       const marker = readScopeMarker(root);
-      if (!marker) throw new Error("no .session-search.json to restore");
+      if (!marker) throw new Error(`no ${PROJECT.marker} to restore`);
       if ("disabled" in marker)
         throw new Error("disabled marker has no project to restore");
       return setupScope(state, marker, root);
@@ -222,7 +224,7 @@ if (args[0] === "--help" || !args.length) {
           : error instanceof Error
             ? error.message
             : "unknown error";
-    process.stderr.write(`session-search: ${message}\n`);
+    process.stderr.write(`${APP_NAME}: ${message}\n`);
     process.exitCode = 1;
   }
 }

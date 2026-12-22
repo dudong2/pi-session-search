@@ -5,15 +5,23 @@ import {
 } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
-import { allocateScope, listProjects, resolveScope } from "./projects.ts";
-import { MAX_SNAPSHOT_MESSAGES, parseSnapshot } from "./session-contract.ts";
+import {
+  APP_NAME,
+  MAX_IDENTIFIER_LENGTH,
+  MCP,
+  PROJECT,
+  QUERY,
+  SNAPSHOT,
+} from "./constants.ts";
+import { allocateScope, listProjects } from "./projects.ts";
+import { parseIndexSnapshot } from "./session-contract.ts";
 import { indexScopeSnapshot, queryProject } from "./sessions.ts";
-import { searchProject } from "./shared-index.ts";
+import { searchWorkspace } from "./shared-index.ts";
 
 const query = z.strictObject({
   mode: z.enum(["search", "around"]),
-  text: z.string().min(1).max(300).optional(),
-  limit: z.number().int().min(1).max(20).optional(),
+  text: z.string().min(1).max(QUERY.maxTextLength).optional(),
+  limit: z.number().int().min(1).max(QUERY.maxHits).optional(),
   ref: z
     .strictObject({
       project: z.string(),
@@ -23,18 +31,16 @@ const query = z.strictObject({
       messageId: z.string(),
     })
     .optional(),
-  before: z.number().int().min(0).max(6).optional(),
-  after: z.number().int().min(0).max(6).optional(),
+  before: z.number().int().min(0).max(QUERY.maxContext).optional(),
+  after: z.number().int().min(0).max(QUERY.maxContext).optional(),
 });
-const selection = z.strictObject({
-  project: z.string().max(64),
-  scope: z.string().max(64),
-});
+const projectKey = z.string().max(PROJECT.maxKeyLength);
+const selection = z.strictObject({ project: projectKey, scope: projectKey });
 const snapshot = z.strictObject({
-  version: z.literal(1),
-  harness: z.string().max(160),
-  sessionId: z.string().max(160),
-  messages: z.array(z.unknown()).max(MAX_SNAPSHOT_MESSAGES),
+  version: z.literal(SNAPSHOT.version),
+  harness: z.string().max(MAX_IDENTIFIER_LENGTH),
+  sessionId: z.string().max(MAX_IDENTIFIER_LENGTH),
+  messages: z.array(z.unknown()).max(SNAPSHOT.maxMessages),
 });
 
 function result(value: unknown) {
@@ -42,15 +48,17 @@ function result(value: unknown) {
 }
 
 function createServerTools(state: string) {
-  const server = new McpServer({ name: "session-search", version: "1.0.0" });
+  const server = new McpServer({ name: APP_NAME, version: MCP.serverVersion });
   server.registerTool(
-    "session_query",
+    MCP.tools.query,
     {
-      description:
-        "Search a project from its .session-search.json marker. Use search with text, or around with a ref returned by search.",
+      description: `Search a project from its ${PROJECT.marker} marker. Use search with text, or around with a ref returned by search.`,
       inputSchema: query.extend({
-        project: z.string().max(64),
-        additionalProjects: z.array(z.string().max(64)).max(20).optional(),
+        project: projectKey,
+        additionalProjects: z
+          .array(projectKey)
+          .max(QUERY.maxAdditionalProjects)
+          .optional(),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -58,7 +66,7 @@ function createServerTools(state: string) {
       result(queryProject(state, project, input, additionalProjects)),
   );
   server.registerTool(
-    "session_ingest",
+    MCP.tools.ingest,
     {
       description:
         "Store a complete, projected session snapshot in the specified project and scope. Used by session-search adapters.",
@@ -73,14 +81,14 @@ function createServerTools(state: string) {
       result(
         indexScopeSnapshot(
           state,
-          parseSnapshot({ ...input.snapshot, cwd: "" }),
+          parseIndexSnapshot(input.snapshot),
           input.selection,
           { preserveExisting: input.preserveExisting },
         ),
       ),
   );
   server.registerTool(
-    "session_projects",
+    MCP.tools.projects,
     {
       description: "List projects and their logical scopes.",
       inputSchema: z.strictObject({}),
@@ -89,70 +97,63 @@ function createServerTools(state: string) {
     () => result(listProjects(state)),
   );
   server.registerTool(
-    "session_allocate_scope",
+    MCP.tools.allocateScope,
     {
       description:
         "Allocate a scope after the user chooses a project, or remember an explicit scope key.",
       inputSchema: z.strictObject({
-        project: z.string().max(64),
-        hint: z.string().max(255).optional(),
-        scope: z.string().max(64).optional(),
+        project: projectKey,
+        hint: z.string().max(PROJECT.maxScopeHintLength).optional(),
+        scope: projectKey.optional(),
       }),
       annotations: { destructiveHint: false, openWorldHint: false },
     },
     ({ project, hint, scope }) =>
-      result(allocateScope(state, project, hint ?? "checkout", scope)),
+      result(
+        allocateScope(state, project, hint ?? PROJECT.defaultScope, scope),
+      ),
   );
   return server;
 }
 
 export function serveSessionSearch(state: string, cwd: string) {
   serveStdio(() => {
-    const server = new McpServer({ name: "session-search", version: "1.0.0" });
+    const server = new McpServer({
+      name: APP_NAME,
+      version: MCP.serverVersion,
+    });
     server.registerTool(
-      "session_query",
+      MCP.tools.query,
       {
-        description:
-          "Search local session history in the project selected by .session-search.json. Use search with text, or around with a ref returned by search.",
+        description: `Search local session history in the project selected by ${PROJECT.marker}. Use search with text, or around with a ref returned by search.`,
         inputSchema: query,
         annotations: { readOnlyHint: true, openWorldHint: false },
       },
-      async (args) => {
-        const scope = resolveScope(cwd);
-        return result(
-          scope
-            ? await searchProject(state, scope.project, args)
-            : { status: "unregistered" },
-        );
-      },
+      async (args) => result(await searchWorkspace(state, cwd, args)),
     );
     return server;
   });
 }
-
-// JSON escaping can use up to six bytes per byte of searchable text.
-const MAX_MCP_BODY = 224 * 1024 * 1024;
 
 async function requestBody(request: IncomingMessage) {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > MAX_MCP_BODY) return null;
+    if (size > MCP.maxBodyBytes) return null;
     chunks.push(chunk);
   }
   return Buffer.concat(chunks, size);
 }
 
 export function serveSharedSessionSearch(state: string, port: number) {
-  const listenAddress = "127.0.0.1";
   const listener = createServer(async (request, response) => {
     const address = listener.address();
     if (!address || typeof address === "string") {
       response.writeHead(503).end();
       return;
     }
-    const endpoint = new URL(`http://${listenAddress}:${address.port}`);
+    const endpoint = new URL(`http://${MCP.host}:${address.port}`);
     const { host, origin } = endpoint;
     if (
       request.headers.host !== host ||
@@ -161,7 +162,7 @@ export function serveSharedSessionSearch(state: string, port: number) {
       response.writeHead(403).end();
       return;
     }
-    if (request.url !== "/mcp") {
+    if (request.url !== MCP.path) {
       response.writeHead(404).end();
       return;
     }
@@ -183,7 +184,7 @@ export function serveSharedSessionSearch(state: string, port: number) {
         if (value !== undefined)
           headers.set(name, Array.isArray(value) ? value.join(", ") : value);
       }
-      const incoming = new Request(`${origin}/mcp`, {
+      const incoming = new Request(`${origin}${MCP.path}`, {
         method: request.method,
         headers,
         body: body ? new Uint8Array(body) : undefined,
@@ -202,12 +203,11 @@ export function serveSharedSessionSearch(state: string, port: number) {
       await server.close();
     }
   });
-  listener.listen(port, listenAddress, () => {
+  listener.listen(port, MCP.host, () => {
     const address = listener.address();
     if (address && typeof address !== "string")
       process.stderr.write(
-        `session-search MCP listening at http://${listenAddress}:${address.port}/mcp\n`,
+        `${APP_NAME} MCP listening at http://${MCP.host}:${address.port}${MCP.path}\n`,
       );
   });
-  return listener;
 }

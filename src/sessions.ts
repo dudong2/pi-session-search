@@ -1,21 +1,21 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { QUERY, STORAGE } from "./constants.ts";
 import {
   type Scope,
   indexedScopes,
   key,
   openDatabase,
   parseScope,
-  resolveScope,
   scopeIndexDirectory,
   transaction,
 } from "./projects.ts";
-import { identifier, object, parseSnapshot } from "./session-contract.ts";
+import { identifier, object } from "./session-contract.ts";
 import type {
   Role,
   SessionMessage,
-  SessionSnapshot,
+  IndexSnapshot,
 } from "./session-contract.ts";
 
 const schema = `
@@ -37,7 +37,7 @@ const schema = `
 function forScope(state: string, scope: Scope, write: boolean) {
   const root = scopeIndexDirectory(state, scope, write);
   if (!root) return null;
-  const db = openDatabase(join(root, "sessions.sqlite"), write);
+  const db = openDatabase(join(root, STORAGE.sessionsDatabase), write);
   if (db && write) {
     try {
       db.exec(schema);
@@ -53,7 +53,7 @@ function normalize(text: string): string {
   return text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
 }
 
-export function searchTokens(value: string): string[] {
+function searchTokens(value: string): string[] {
   const tokens: string[] = [];
   for (const word of normalize(value).match(
     /[가-힣]+|(?:(?![가-힣])[\p{L}\p{N}])+/gu,
@@ -88,17 +88,10 @@ function redact(value: string): string {
     );
 }
 
-export function ingestSession(state: string, input: unknown, target?: Scope) {
-  const snapshot = parseSnapshot(input);
-  const binding = target ?? resolveScope(snapshot.cwd);
-  if (!binding) return { status: "unregistered" as const };
-  return indexScopeSnapshot(state, snapshot, binding);
-}
-
 // The bulk operator can explicitly map historical folders to offline scopes.
 export function indexScopeSnapshot(
   state: string,
-  snapshot: Omit<SessionSnapshot, "cwd">,
+  snapshot: IndexSnapshot,
   scope: Scope,
   options: { preserveExisting?: boolean } = {},
 ) {
@@ -256,15 +249,25 @@ function bounded(
   return value;
 }
 
-export function parseQuery(input: unknown): Query {
+function parseQuery(input: unknown): Query {
   const q = object(input);
   if (
     q.mode === "search" &&
     Object.keys(q).every((key) => ["mode", "text", "limit"].includes(key))
   ) {
-    if (typeof q.text !== "string" || !q.text.trim() || q.text.length > 300)
-      throw new Error("search text must have 1 to 300 characters");
-    return { mode: "search", text: q.text, limit: bounded(q.limit, 8, 1, 20) };
+    if (
+      typeof q.text !== "string" ||
+      !q.text.trim() ||
+      q.text.length > QUERY.maxTextLength
+    )
+      throw new Error(
+        `search text must have 1 to ${QUERY.maxTextLength} characters`,
+      );
+    return {
+      mode: "search",
+      text: q.text,
+      limit: bounded(q.limit, QUERY.defaultHits, 1, QUERY.maxHits),
+    };
   }
   if (
     q.mode === "around" &&
@@ -287,8 +290,8 @@ export function parseQuery(input: unknown): Query {
         sessionId: identifier(ref.sessionId),
         messageId: identifier(ref.messageId),
       },
-      before: bounded(q.before, 2, 0, 6),
-      after: bounded(q.after, 2, 0, 6),
+      before: bounded(q.before, QUERY.defaultContext, 0, QUERY.maxContext),
+      after: bounded(q.after, QUERY.defaultContext, 0, QUERY.maxContext),
     };
   }
   throw new Error("expected search or around without a project override");
@@ -306,7 +309,7 @@ function reference(location: Scope, r: Row): Ref {
 
 function search(db: DatabaseSync, location: Scope, q: Search) {
   const needle = normalize(q.text);
-  const tokens = [...new Set(searchTokens(needle))].slice(0, 40);
+  const tokens = [...new Set(searchTokens(needle))].slice(0, QUERY.maxTokens);
   if (!tokens.length) return [];
   // Only generated letter/number tokens enter the FTS expression. SQL literals
   // and refinements are parameterized independently.
@@ -321,7 +324,7 @@ function search(db: DatabaseSync, location: Scope, q: Search) {
     .map((entry, rank) => {
       const r = readRow(entry);
       const hit = r.body.toLowerCase().indexOf(needle);
-      const start = Math.max(0, hit - 100);
+      const start = Math.max(0, hit - QUERY.excerptLead);
       return {
         exact: Number(entry.exact),
         rank,
@@ -330,8 +333,8 @@ function search(db: DatabaseSync, location: Scope, q: Search) {
         role: r.role,
         excerpt:
           (start ? "…" : "") +
-          r.body.slice(start, start + 480) +
-          (r.body.length > start + 480 ? "…" : ""),
+          r.body.slice(start, start + QUERY.excerptLength) +
+          (r.body.length > start + QUERY.excerptLength ? "…" : ""),
       };
     });
 }
@@ -376,8 +379,8 @@ function around(db: DatabaseSync, q: Around) {
       focus: r.message_id === focus.message_id,
       at: r.at,
       role: r.role satisfies SessionMessage["role"],
-      text: r.body.slice(0, 3500),
-      truncated: r.body.length > 3500,
+      text: r.body.slice(0, QUERY.maxContextTextLength),
+      truncated: r.body.length > QUERY.maxContextTextLength,
     })),
   };
 }
@@ -409,17 +412,6 @@ function searchProjects(state: string, projects: Set<string>, query: Search) {
     .map(({ exact: _exact, rank: _rank, ...hit }) => hit);
 }
 
-export function querySessions(
-  state: string,
-  cwd: string,
-  query: unknown,
-  additionalProjects: readonly string[] = [],
-) {
-  const binding = resolveScope(cwd);
-  if (!binding) return { status: "unregistered" as const };
-  return queryProject(state, binding.project, query, additionalProjects);
-}
-
 export function queryProject(
   state: string,
   projectKey: string,
@@ -427,8 +419,10 @@ export function queryProject(
   additionalProjects: readonly string[] = [],
 ) {
   const q = parseQuery(query);
-  if (additionalProjects.length > 20)
-    throw new Error("at most 20 additional projects");
+  if (additionalProjects.length > QUERY.maxAdditionalProjects)
+    throw new Error(
+      `at most ${QUERY.maxAdditionalProjects} additional projects`,
+    );
   const project = key(projectKey);
   const allowed = new Set([project, ...additionalProjects.map(key)]);
   if (q.mode === "search")

@@ -10,7 +10,7 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { ingestSession } from "../src/sessions.ts";
+import { ingestSession } from "./session-fixtures.ts";
 import {
   SCOPE_MARKER,
   listProjects,

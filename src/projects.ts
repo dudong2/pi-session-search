@@ -17,9 +17,10 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { APP_NAME, ENV, PROJECT, STORAGE } from "./constants.ts";
 import { object } from "./session-contract.ts";
 
-export const SCOPE_MARKER = ".session-search.json";
+export const SCOPE_MARKER = PROJECT.marker;
 export type Scope = { project: string; scope: string };
 export type ScopeBinding = Scope & { root: string };
 type ScopeMarker = Scope | { disabled: true };
@@ -31,11 +32,8 @@ export function missing(e: unknown): boolean {
 
 export function stateDirectory(env: NodeJS.ProcessEnv = process.env): string {
   const dir =
-    env.SESSION_SEARCH_STATE_DIR ??
-    join(
-      env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
-      "session-search",
-    );
+    env[ENV.stateDirectory] ??
+    join(env[ENV.xdgStateHome] || join(homedir(), ".local", "state"), APP_NAME);
   if (!isAbsolute(dir))
     throw new Error("session DB directory must be absolute");
   return dir;
@@ -47,7 +45,9 @@ function privatePath(path: string, kind: "directory" | "file"): void {
     !(kind === "directory"
       ? st.isDirectory()
       : st.isFile() && st.nlink === 1) ||
-    (process.getuid && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0))
+    (process.getuid &&
+      (st.uid !== process.getuid() ||
+        (st.mode & STORAGE.nonOwnerModeMask) !== 0))
   )
     throw new Error("session DB state must be private and must not be linked");
 }
@@ -57,12 +57,13 @@ export function openDatabase(
   writable: boolean,
 ): DatabaseSync | null {
   const directory = dirname(path);
-  if (writable) mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (writable)
+    mkdirSync(directory, { recursive: true, mode: STORAGE.directoryMode });
   try {
     privatePath(directory, "directory");
     if (writable) {
       try {
-        closeSync(openSync(path, "wx", 0o600));
+        closeSync(openSync(path, "wx", STORAGE.fileMode));
       } catch (e) {
         if (!(e instanceof Error && "code" in e && e.code === "EEXIST"))
           throw e;
@@ -78,7 +79,7 @@ export function openDatabase(
     enableForeignKeyConstraints: true,
   });
   try {
-    db.exec("PRAGMA busy_timeout=500;");
+    db.exec(`PRAGMA busy_timeout=${STORAGE.busyTimeoutMs};`);
     return db;
   } catch (e) {
     db.close();
@@ -101,11 +102,12 @@ export function transaction<T>(db: DatabaseSync, run: () => T): T {
 export function key(value: unknown): string {
   if (
     typeof value !== "string" ||
-    !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(value) ||
+    value.length > PROJECT.maxKeyLength ||
+    !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(value) ||
     /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(value)
   )
     throw new Error(
-      "project and scope keys must be 1–64 lowercase letters, digits or internal hyphens",
+      `project and scope keys must be 1–${PROJECT.maxKeyLength} lowercase letters, digits or internal hyphens`,
     );
   return value;
 }
@@ -114,7 +116,7 @@ export function suggestedKey(value: string): string {
   return value
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
-    .slice(0, 64)
+    .slice(0, PROJECT.maxKeyLength)
     .replace(/^-|-$/g, "");
 }
 
@@ -128,7 +130,7 @@ export function sameScope(a: Scope, b: Scope): boolean {
 }
 
 function scopeCatalog(state: string, writable: boolean) {
-  const db = openDatabase(join(state, "scopes.sqlite"), writable);
+  const db = openDatabase(join(state, STORAGE.scopeCatalog), writable);
   if (db && writable) {
     try {
       db.exec(`CREATE TABLE IF NOT EXISTS scopes (
@@ -170,10 +172,11 @@ export function directory(path: string): string {
   return root;
 }
 
-export function directoryIdentity(path: string): string {
-  const st = lstatSync(path, { bigint: true });
-  if (!st.isDirectory()) throw new Error("project path is not a directory");
-  return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
+function registrationRoot(path: string): string {
+  const root = directory(path);
+  if (parse(root).root === root)
+    throw new Error("cannot register a filesystem root");
+  return root;
 }
 
 function filePresent(path: string): boolean {
@@ -231,7 +234,7 @@ export function readMarker(path: string, maxBytes: number) {
 }
 
 export function readScopeMarker(root: string): ScopeMarker | null {
-  const found = readMarker(join(root, SCOPE_MARKER), 4096);
+  const found = readMarker(join(root, SCOPE_MARKER), PROJECT.maxMarkerBytes);
   if (!found) return null;
   const { marker } = found;
   if (Object.hasOwn(marker, "disabled")) {
@@ -246,10 +249,8 @@ export function readScopeMarker(root: string): ScopeMarker | null {
   return parseScope(marker);
 }
 
-function matchingMarker(
-  binding: ScopeBinding,
-  found = readScopeMarker(binding.root),
-): boolean {
+function matchingMarker(binding: ScopeBinding): boolean {
+  const found = readScopeMarker(binding.root);
   if (!found) return false;
   if ("disabled" in found)
     throw new Error(
@@ -264,11 +265,11 @@ function matchingMarker(
 
 function createMarker(root: string, marker: ScopeMarker): CreatedMarker {
   const path = join(root, SCOPE_MARKER);
-  const tempDir = mkdtempSync(join(root, ".session-search-marker-"));
+  const tempDir = mkdtempSync(join(root, `.${APP_NAME}-marker-`));
   const temp = join(tempDir, SCOPE_MARKER);
   try {
     writeFileSync(temp, `${JSON.stringify(marker, null, 2)}\n`, {
-      mode: 0o600,
+      mode: STORAGE.fileMode,
     });
     const { dev, ino } = lstatSync(temp, { bigint: true });
     linkSync(temp, path);
@@ -346,6 +347,23 @@ export function resolveScope(cwd: string): ScopeBinding | null {
   return null;
 }
 
+export function matchesScope(cwd: string, scope: Scope): boolean {
+  const binding = resolveScope(cwd);
+  return binding !== null && sameScope(binding, scope);
+}
+
+export function existingProjectMarker(
+  root: string,
+  project: string,
+): Scope | null {
+  const marker = readScopeMarker(root);
+  if (marker && ("disabled" in marker || marker.project !== project))
+    throw new Error(
+      `existing ${PROJECT.marker} conflicts with project ${project}`,
+    );
+  return marker;
+}
+
 function rememberScope(db: DatabaseSync, { project, scope }: Scope): void {
   db.prepare("INSERT INTO scopes VALUES (?,?) ON CONFLICT DO NOTHING").run(
     project,
@@ -374,10 +392,8 @@ export function registerScopes(
   if (!bindings.length) return;
   writeBindings(state, (db, created) => {
     for (const binding of bindings) {
-      if (directory(binding.root) !== binding.root)
+      if (registrationRoot(binding.root) !== binding.root)
         throw new Error("scope root changed");
-      if (parse(binding.root).root === binding.root)
-        throw new Error("cannot register a filesystem root");
       verify?.(binding);
       ensureMarker(binding, created);
       rememberScope(db, parseScope(binding));
@@ -401,7 +417,7 @@ function nextScope(
   project: string,
   hint: string,
 ) {
-  let base = "checkout";
+  let base: string = PROJECT.defaultScope;
   try {
     base = key(suggestedKey(hint));
   } catch {
@@ -415,7 +431,7 @@ function nextScope(
   let scope = base;
   for (let number = 2; reserved.has(scope); number++) {
     const suffix = `-${number}`;
-    scope = `${base.slice(0, 64 - suffix.length).replace(/-+$/, "")}${suffix}`;
+    scope = `${base.slice(0, PROJECT.maxKeyLength - suffix.length).replace(/-+$/, "")}${suffix}`;
   }
   return { project, scope };
 }
@@ -437,9 +453,7 @@ export function allocateScope(
 }
 
 export function writeProjectMarker(path: string, scope: Scope): ScopeBinding {
-  const root = directory(path);
-  if (parse(root).root === root)
-    throw new Error("cannot register a filesystem root");
+  const root = registrationRoot(path);
   const binding = { ...parseScope(scope), root };
   withMarkers((created) => ensureMarker(binding, created));
   return binding;
@@ -451,16 +465,11 @@ export function registerProject(
   path: string,
 ): ScopeBinding {
   const project = key(projectKey);
-  const root = directory(path);
-  if (parse(root).root === root)
-    throw new Error("cannot register a filesystem root");
+  const root = registrationRoot(path);
   return writeBindings(state, (db, created) => {
-    const existing = readScopeMarker(root);
-    if (existing && ("disabled" in existing || existing.project !== project))
-      throw new Error(
-        `existing ${SCOPE_MARKER} conflicts with project ${project}`,
-      );
-    const scope = existing ?? nextScope(db, state, project, basename(root));
+    const scope =
+      existingProjectMarker(root, project) ??
+      nextScope(db, state, project, basename(root));
     const binding = { ...scope, root };
     ensureMarker(binding, created);
     rememberScope(db, scope);
@@ -483,7 +492,7 @@ export function listProjects(state: string) {
       db.close();
     }
   }
-  const root = stateSubdirectory(state, ["projects"], false);
+  const root = stateSubdirectory(state, [STORAGE.projectsDirectory], false);
   if (root) {
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -511,13 +520,14 @@ function stateSubdirectory(
 ): string | null {
   let path = state;
   try {
-    if (write) mkdirSync(path, { recursive: true, mode: 0o700 });
+    if (write)
+      mkdirSync(path, { recursive: true, mode: STORAGE.directoryMode });
     privatePath(path, "directory");
     for (const segment of segments) {
       path = join(path, segment);
       if (write) {
         try {
-          mkdirSync(path, { mode: 0o700 });
+          mkdirSync(path, { mode: STORAGE.directoryMode });
         } catch (e) {
           if (!(e instanceof Error && "code" in e && e.code === "EEXIST"))
             throw e;
@@ -540,7 +550,7 @@ export function scopeIndexDirectory(
   const { project, scope } = parseScope(value);
   return stateSubdirectory(
     state,
-    ["projects", project, "scopes", scope],
+    [STORAGE.projectsDirectory, project, STORAGE.scopesDirectory, scope],
     write,
   );
 }
@@ -548,7 +558,7 @@ export function scopeIndexDirectory(
 export function indexedScopes(state: string, project: string): Scope[] {
   const path = stateSubdirectory(
     state,
-    ["projects", key(project), "scopes"],
+    [STORAGE.projectsDirectory, key(project), STORAGE.scopesDirectory],
     false,
   );
   if (!path) return [];

@@ -15,14 +15,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { importLegacy, importRegistered } from "../src/migration.ts";
+import {
+  directoryIdentity,
+  importLegacy,
+  importRegistered,
+} from "../src/migration.ts";
 import {
   projectOmpSession,
   readTranscriptSnapshot,
 } from "../src/transcript-log.ts";
 import {
   SCOPE_MARKER,
-  directoryIdentity,
   listProjects,
   openDatabase,
   registerProject,
@@ -32,7 +35,7 @@ import {
   scopeIndexDirectory,
 } from "../src/projects.ts";
 import type { SessionSnapshot } from "../src/session-contract.ts";
-import { ingestSession, querySessions } from "../src/sessions.ts";
+import { ingestSession, querySessions } from "./session-fixtures.ts";
 
 const at = "2026-12-10T12:00:00.000Z";
 

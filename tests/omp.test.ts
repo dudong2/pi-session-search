@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import omp from "../omp.ts";
 import { SCOPE_MARKER, registerScope } from "../src/projects.ts";
-import { ingestSession, querySessions } from "../src/sessions.ts";
+import { ingestSession, querySessions } from "./session-fixtures.ts";
 import {
   readTranscriptHeader,
   readTranscriptSnapshot,

@@ -1,4 +1,5 @@
 import { lstatSync } from "node:fs";
+import { QUERY } from "./constants.ts";
 import {
   type SearchContext,
   configureProject,
@@ -6,25 +7,17 @@ import {
   searchSession,
 } from "./extension-shared.ts";
 import { indexWarnings } from "./index-warnings.ts";
-import { resolveScope, sameScope, stateDirectory } from "./projects.ts";
+import { matchesScope, resolveScope, stateDirectory } from "./projects.ts";
+import {
+  type QuerySchemaBuilder,
+  queryParameters,
+} from "./query-parameters.ts";
 import { object } from "./session-contract.ts";
 import { saveSessionSync } from "./shared-index.ts";
 import { projectOmpSession } from "./transcript-log.ts";
 
 // The adapter only relies on OMP 19's documented host surface. Use its injected
 // schema builder so loading the extension does not install another SDK/runtime.
-type OmpSchema = object;
-type OmpType = {
-  String(options: { minLength: number; maxLength: number }): OmpSchema;
-  Integer(options: { minimum: number; maximum: number }): OmpSchema;
-  Object(
-    fields: Record<string, OmpSchema>,
-    options: { additionalProperties: false },
-  ): OmpSchema;
-  Union(variants: OmpSchema[]): OmpSchema;
-  Literal(value: string): OmpSchema;
-  Optional(schema: OmpSchema): OmpSchema;
-};
 type OmpContext = SearchContext & {
   agent: { kind: "main" | "sub" };
   sessionManager: SearchContext["sessionManager"] & {
@@ -38,7 +31,7 @@ type OmpContext = SearchContext & {
   };
 };
 type OmpApi = {
-  typebox: { Type: OmpType };
+  typebox: { Type: QuerySchemaBuilder<object> };
   on(
     event: "session_start" | "session_switch" | "session_clear",
     handler: (event: unknown, ctx: OmpContext) => void | Promise<void>,
@@ -58,7 +51,7 @@ type OmpApi = {
     tool: typeof queryTool & {
       approval: "read";
       loadMode: "essential";
-      parameters: OmpSchema;
+      parameters: object;
       execute(
         id: string,
         args: unknown,
@@ -69,26 +62,6 @@ type OmpApi = {
     },
   ): void;
 };
-
-function parameters(t: OmpType) {
-  const id = t.String({ minLength: 1, maxLength: 160 });
-  return t.Object(
-    {
-      mode: t.Union([t.Literal("search"), t.Literal("around")]),
-      text: t.Optional(t.String({ minLength: 1, maxLength: 300 })),
-      limit: t.Optional(t.Integer({ minimum: 1, maximum: 20 })),
-      ref: t.Optional(
-        t.Object(
-          { project: id, scope: id, harness: id, sessionId: id, messageId: id },
-          { additionalProperties: false },
-        ),
-      ),
-      before: t.Optional(t.Integer({ minimum: 0, maximum: 6 })),
-      after: t.Optional(t.Integer({ minimum: 0, maximum: 6 })),
-    },
-    { additionalProperties: false },
-  );
-}
 
 function indexCompletedOmpSession(
   ctx: OmpContext,
@@ -109,8 +82,7 @@ function indexCompletedOmpSession(
       manager.getHeader(),
       manager.getEntries(),
     );
-    const origin = resolveScope(snapshot.cwd);
-    if (!origin || !sameScope(current, origin)) return;
+    if (!matchesScope(snapshot.cwd, current)) return;
     saveSessionSync(state, current, snapshot);
     warnings.clear(file);
   } catch (error) {
@@ -131,12 +103,12 @@ export default function sessionSearch(omp: OmpApi) {
     if (ctx.agent.kind === "main" && !event.willContinue)
       indexCompletedOmpSession(ctx, warnings);
   });
-  omp.registerCommand("session-search-projects", session.command);
+  omp.registerCommand(QUERY.projectsCommand, session.command);
   omp.registerTool({
     ...queryTool,
     approval: "read",
     loadMode: "essential",
-    parameters: parameters(omp.typebox.Type),
+    parameters: queryParameters(omp.typebox.Type),
     async execute(_id, args, signal, _update, ctx) {
       // OMP tool calls can include optional fields from both modes.
       const { text, limit, ref, before, after, ...query } = object(args);

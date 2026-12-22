@@ -17,7 +17,7 @@ import {
   readTranscriptSnapshot,
 } from "../src/transcript-log.ts";
 import { registerScope } from "../src/projects.ts";
-import { querySessions } from "../src/sessions.ts";
+import { querySessions } from "./session-fixtures.ts";
 import { bulkIngestTranscripts } from "../src/transcript-bulk.ts";
 
 const bulkIngestOmp = (

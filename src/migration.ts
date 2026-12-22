@@ -6,10 +6,10 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse } from "node:path";
+import { PROJECT, STORAGE } from "./constants.ts";
 import {
   type ScopeBinding,
   directory,
-  directoryIdentity,
   key,
   openDatabase,
   readMarker,
@@ -20,7 +20,6 @@ import {
 } from "./projects.ts";
 import { identifier, object } from "./session-contract.ts";
 
-const legacyMarker = ".pi-memory-scope.json";
 type Source = {
   binding: ScopeBinding;
   oldProject: string;
@@ -82,12 +81,18 @@ function selectDistinct(sources: Source[], plan: Plan) {
   return selected;
 }
 
+export function directoryIdentity(path: string): string {
+  const st = lstatSync(path, { bigint: true });
+  if (!st.isDirectory()) throw new Error("project path is not a directory");
+  return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
+}
+
 function unchangedSource(source: Source) {
   const { root } = source.binding;
   if (directoryIdentity(root) !== source.identity) return false;
   const before = source.legacy;
   if (!before) return true;
-  const after = lstatSync(join(root, legacyMarker), {
+  const after = lstatSync(join(root, PROJECT.legacyMarker), {
     bigint: true,
     throwIfNoEntry: false,
   });
@@ -132,7 +137,7 @@ function removeLegacyMarkers(plan: LegacyPlan, selected: Map<string, Source>) {
         plan.skipped.push({ root, reason: "legacy-marker-changed" });
         continue;
       }
-      const path = join(root, legacyMarker);
+      const path = join(root, PROJECT.legacyMarker);
       unlinkSync(path);
       plan.removed.push(path);
     } catch {
@@ -168,7 +173,7 @@ export function importLegacy(
       entry.scopeId !== scopeId ||
       !name ||
       !isAbsolute(path) ||
-      basename(path) !== legacyMarker
+      basename(path) !== PROJECT.legacyMarker
     ) {
       plan.skipped.push({ root: path, reason: "invalid-binding" });
       continue;
@@ -176,11 +181,11 @@ export function importLegacy(
     try {
       identifier(scopeId);
       const root = directory(dirname(path));
-      const markerPath = join(root, legacyMarker);
+      const markerPath = join(root, PROJECT.legacyMarker);
       if (markerPath === catalogPath)
         throw new Error("the catalog is not a source marker");
       const identity = directoryIdentity(root);
-      const found = readMarker(markerPath, 16 * 1024);
+      const found = readMarker(markerPath, PROJECT.maxLegacyMarkerBytes);
       if (
         found?.marker.version !== 2 ||
         found.marker.projectId !== oldProject ||
@@ -210,7 +215,7 @@ export function importLegacy(
 
 export function importRegistered(state: string, apply: boolean): Plan {
   const plan = result();
-  const db = openDatabase(join(state, "projects.sqlite"), false);
+  const db = openDatabase(join(state, STORAGE.legacyCatalog), false);
   if (!db) return plan;
   const sources: Source[] = [];
   try {
@@ -222,7 +227,12 @@ export function importRegistered(state: string, apply: boolean): Plan {
         !/^project_[A-Za-z0-9-]+$/.test(project_id)
       )
         continue;
-      const path = join(state, "projects", project_id, "sessions.sqlite");
+      const path = join(
+        state,
+        STORAGE.projectsDirectory,
+        project_id,
+        STORAGE.sessionsDatabase,
+      );
       if (lstatSync(path, { throwIfNoEntry: false })?.isFile())
         plan.legacyIndexes.push(path);
     }

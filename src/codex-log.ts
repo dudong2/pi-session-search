@@ -1,6 +1,7 @@
+import { MAX_CWD_LENGTH, SNAPSHOT } from "./constants.ts";
 import {
-  MAX_SNAPSHOT_MESSAGES,
-  MAX_SNAPSHOT_TEXT_BYTES,
+  checkSnapshotMessageCount,
+  checkSnapshotTextSize,
   type RecordValue,
   type Role,
   type SessionMessage,
@@ -32,7 +33,7 @@ export function codexHeader(value: unknown) {
   const mode = meta.history_mode ?? "legacy";
   if (mode !== "legacy" && mode !== "paginated")
     throw new Error("unsupported Codex history mode");
-  if (typeof meta.cwd !== "string" || meta.cwd.length > 4096)
+  if (typeof meta.cwd !== "string" || meta.cwd.length > MAX_CWD_LENGTH)
     throw new Error("invalid session cwd");
   return { sessionId: identifier(meta.id), cwd: meta.cwd, mode };
 }
@@ -127,10 +128,8 @@ export function codexProjection(head: CodexHeader) {
       }
       if (!text.trim()) return;
       bytes += Buffer.byteLength(text);
-      if (bytes > MAX_SNAPSHOT_TEXT_BYTES)
-        throw new Error("searchable session text exceeds 32 MiB");
-      if (messages.length >= MAX_SNAPSHOT_MESSAGES)
-        throw new Error("too many searchable session messages (limit: 50000)");
+      checkSnapshotTextSize(bytes);
+      checkSnapshotMessageCount(messages.length + 1);
       const ordinal = row.ordinal;
       const id =
         typeof ordinal === "number" &&
@@ -148,7 +147,7 @@ export function codexProjection(head: CodexHeader) {
     },
     finish() {
       return parseSnapshot({
-        version: 1,
+        version: SNAPSHOT.version,
         harness: "codex",
         sessionId: head.sessionId,
         cwd: head.cwd,
