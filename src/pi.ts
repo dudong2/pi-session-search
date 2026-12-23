@@ -1,22 +1,22 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type TSchema, Type } from "typebox";
 import { MCP, PREVIOUS, QUERY, TOOL_OUTPUT } from "./constants.ts";
 import {
-  type SearchContext,
   configureProject,
   queryTool,
   searchSession,
 } from "./extension-shared.ts";
 import { indexWarnings } from "./index-warnings.ts";
-import { matchesScope, resolveScope, stateDirectory } from "./projects.ts";
+import { resolveScope, type Scope, stateDirectory } from "./projects.ts";
 import { queryParameters } from "./query-parameters.ts";
-import { saveSession, saveToolOutput } from "./shared-index.ts";
+import { savePiTranscript, saveToolOutput, storedToolTimeline } from "./shared-index.ts";
+import { sensitiveToolInput } from "./timeline-contract.ts";
 import { isLargeToolOutput, prepareToolOutput } from "./tool-outputs.ts";
-import { readTranscriptSnapshot } from "./transcript-log.ts";
 
 async function indexCompletedPiSession(
-  ctx: SearchContext,
+  ctx: ExtensionContext,
   warnings: ReturnType<typeof indexWarnings>,
+  recordTools: (state: string, scope: Scope, sessionId: string) => Promise<boolean>,
 ) {
   const manager = ctx.sessionManager;
   const file = manager.getSessionFile();
@@ -25,20 +25,64 @@ async function indexCompletedPiSession(
     const state = stateDirectory();
     const current = resolveScope(manager.getCwd());
     if (!current) return;
-    const snapshot = await readTranscriptSnapshot(file);
-    if (!matchesScope(snapshot.cwd, current)) return;
-    await saveSession(state, current, snapshot);
+    const includeTools = await recordTools(state, current, manager.getSessionId());
+    await savePiTranscript(state, file, current, { includeTools, requireMatchingScope: true });
     warnings.clear(file);
   } catch (error) {
     warnings.report(ctx.ui, file, error);
   }
 }
 
+function captureCallEntry(
+  manager: ExtensionContext["sessionManager"],
+  name: string,
+  callId: string,
+) {
+  let entry = manager.getLeafEntry();
+  // The just-completed call must be on the active Pi branch, not on a sibling.
+  while (entry) {
+    if (entry.type === "message") {
+      const m = entry.message;
+      if (m.role === "user") return;
+      if (m.role === "assistant") {
+        if (m.content.some((block) => block.type === "toolCall" && block.id === callId && block.name === name))
+          return entry.id;
+        return;
+      }
+    }
+    entry = entry.parentId === null ? undefined : manager.getEntry(entry.parentId);
+  }
+}
+
 export default function piSessionSearch(pi: ExtensionAPI) {
   const session = searchSession();
   const warnings = indexWarnings();
+  let newSessionId: string | undefined;
+  const eligibility = new Map<string, Promise<boolean>>();
+  const recordTools = (state: string, scope: Scope, sessionId: string) => {
+    const key = JSON.stringify([state, scope.project, scope.scope, sessionId]);
+    let allowed = eligibility.get(key);
+    if (!allowed) {
+      const fresh = sessionId === newSessionId;
+      allowed = storedToolTimeline(state, scope, sessionId).then(
+        (stored) => fresh || stored,
+        // Older servers still receive the public-only v2 snapshot.
+        () => false,
+      );
+      eligibility.set(key, allowed);
+    }
+    return allowed;
+  };
   pi.on("session_start", (event, ctx) => {
     session.reset();
+    eligibility.clear();
+    const manager = ctx.sessionManager;
+    const fresh = event.reason === "new" || (
+      event.reason === "startup" && !manager.getEntries().some((entry) =>
+        entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant" || entry.message.role === "toolResult")
+      )
+    );
+    newSessionId = fresh ? manager.getSessionId() : undefined;
     if (event.reason === "startup") return configureProject(ctx);
   });
   pi.registerCommand(QUERY.projectsCommand, session.command);
@@ -47,6 +91,7 @@ export default function piSessionSearch(pi: ExtensionAPI) {
       event.isError ||
       event.parentToolCallId ||
       event.toolName === MCP.tools.query ||
+      sensitiveToolInput(event.input) ||
       !pi.getActiveTools().includes(MCP.tools.query) ||
       event.content.some((block) => block.type !== "text")
     )
@@ -87,12 +132,19 @@ export default function piSessionSearch(pi: ExtensionAPI) {
     try {
       const scope = resolveScope(manager.getCwd());
       if (!scope) return;
+      const state = stateDirectory();
+      const sessionId = manager.getSessionId();
+      const entryId = captureCallEntry(manager, event.toolName, event.toolCallId);
+      const call = entryId && await recordTools(state, scope, sessionId)
+        ? { entryId, toolCallId: event.toolCallId }
+        : undefined;
       const output = prepareToolOutput({
-        sessionId: manager.getSessionId(),
+        sessionId,
         tool: event.toolName,
         text: shellText ?? text,
+        call,
       });
-      const outputRef = await saveToolOutput(stateDirectory(), scope, output);
+      const outputRef = await saveToolOutput(state, scope, output);
       const read = JSON.stringify({ mode: "output", outputRef });
       const half = TOOL_OUTPUT.previewCharacters / 2;
       const preview =
@@ -123,7 +175,7 @@ export default function piSessionSearch(pi: ExtensionAPI) {
     if (messages.length !== event.messages.length) return { messages };
   });
   pi.on("agent_settled", (_event, ctx) =>
-    indexCompletedPiSession(ctx, warnings),
+    indexCompletedPiSession(ctx, warnings, recordTools),
   );
   pi.registerTool({
     ...queryTool,

@@ -11,7 +11,8 @@ import {
   scopeIndexDirectory,
   transaction,
 } from "./projects.ts";
-import { redact } from "./redaction.ts";
+import { aroundToolTimeline } from "./timeline-query.ts";
+import { hasStoredTimeline, redactSnapshotContent, writeTimeline } from "./timeline-store.ts";
 import { ensureScopeSchema } from "./scope-schema.ts";
 import { identifier, object } from "./session-contract.ts";
 import type {
@@ -19,6 +20,7 @@ import type {
   SessionMessage,
   IndexSnapshot,
 } from "./session-contract.ts";
+import { archiveToolResults, prepareArchiveBatch } from "./tool-result-archive.ts";
 import {
   type OutputRef,
   prepareToolOutput,
@@ -42,6 +44,17 @@ function forScope(state: string, scope: Scope, write: boolean) {
   return null;
 }
 
+export function hasSessionToolTimeline(state: string, scope: Scope, sessionId: string) {
+  const id = identifier(sessionId);
+  const db = forScope(state, parseScope(scope), false);
+  if (!db) return false;
+  try {
+    return hasStoredTimeline(db, id);
+  } finally {
+    db.close();
+  }
+}
+
 export function indexToolOutput(
   state: string,
   scope: Scope,
@@ -53,6 +66,22 @@ export function indexToolOutput(
   if (!db) throw new Error("scope DB unavailable");
   try {
     return writeToolOutput(db, location, output);
+  } finally {
+    db.close();
+  }
+}
+
+export function indexToolResults(state: string, scope: Scope, sessionId: unknown, results: unknown) {
+  const location = parseScope(scope);
+  const batch = prepareArchiveBatch(sessionId, results);
+  if (!batch.results.length) return [];
+  const db = forScope(state, location, batch.write);
+  if (!db) {
+    if (batch.write) throw new Error("scope DB unavailable");
+    return [];
+  }
+  try {
+    return archiveToolResults(db, location, batch);
   } finally {
     db.close();
   }
@@ -85,16 +114,13 @@ export function indexScopeSnapshot(
   options: { preserveExisting?: boolean } = {},
 ) {
   const location = parseScope(scope);
-  if (!snapshot.messages.length) {
+  if (!snapshot.messages.length && !snapshot.toolTimeline?.entries.length) {
     const existing = forScope(state, location, false);
     if (!existing) return { status: "empty" as const, ...location };
     existing.close();
   }
   const { sessionId } = snapshot;
-  const messages = snapshot.messages.map((m) => ({
-    ...m,
-    text: redact(m.text),
-  }));
+  const { messages, timeline } = redactSnapshotContent(snapshot.messages, snapshot.toolTimeline);
   const digest = createHash("sha256")
     .update(JSON.stringify(messages))
     .digest("hex");
@@ -105,12 +131,14 @@ export function indexScopeSnapshot(
       const previous = db
         .prepare("SELECT digest FROM sessions WHERE session_id=?")
         .get(sessionId);
-      if (previous?.digest === digest)
+      if (previous?.digest === digest) {
+        const changed = timeline && writeTimeline(db, location, sessionId, digest, timeline);
         return {
-          status: "unchanged" as const,
+          status: changed ? ("indexed" as const) : ("unchanged" as const),
           ...location,
           messages: messages.length,
         };
+      }
       const existing = new Map(
         db
           .prepare("SELECT * FROM messages WHERE session_id=?")
@@ -162,6 +190,7 @@ export function indexScopeSnapshot(
         removeIndex.run(current.rowid ?? null);
         removeMessage.run(current.rowid ?? null);
       }
+      if (timeline) writeTimeline(db, location, sessionId, digest, timeline);
       return {
         status: "indexed" as const,
         ...location,
@@ -212,7 +241,7 @@ function readRow(r: Record<string, SQLInputValue>): Row {
   return { session_id, message_id, parent_id, role, at, body };
 }
 type Search = { mode: "search"; text: string; limit: number };
-type Around = { mode: "around"; ref: Ref; before: number; after: number };
+type Around = { mode: "around"; ref: Ref; before: number; after: number; includeTools: boolean };
 type OutputSearch = { mode: "output"; text: string; limit: number };
 type OutputRead = { mode: "output"; outputRef: OutputRef; offset: number };
 type Query = Search | Around | OutputSearch | OutputRead;
@@ -256,7 +285,7 @@ function parseQuery(input: unknown): Query {
   if (
     q.mode === "around" &&
     Object.keys(q).every((key) =>
-      ["mode", "ref", "before", "after"].includes(key),
+      ["mode", "ref", "before", "after", "includeTools"].includes(key),
     )
   ) {
     const ref = object(q.ref);
@@ -266,6 +295,8 @@ function parseQuery(input: unknown): Query {
       )
     )
       throw new Error("invalid reference");
+    if (q.includeTools !== undefined && typeof q.includeTools !== "boolean")
+      throw new Error("includeTools must be a boolean");
     return {
       mode: "around",
       ref: {
@@ -275,6 +306,7 @@ function parseQuery(input: unknown): Query {
       },
       before: bounded(q.before, QUERY.defaultContext, 0, QUERY.maxContext),
       after: bounded(q.after, QUERY.defaultContext, 0, QUERY.maxContext),
+      includeTools: q.includeTools === true,
     };
   }
   if (
@@ -379,6 +411,7 @@ function around(db: DatabaseSync, q: Around) {
       text: r.body.slice(0, QUERY.maxContextTextLength),
       truncated: r.body.length > QUERY.maxContextTextLength,
     })),
+    ...(q.includeTools ? { timeline: aroundToolTimeline(db, sessionId, rows.map((row) => row.message_id)) } : {}),
   };
 }
 

@@ -23,6 +23,7 @@ import {
 import { migrateScopeDatabases } from "./scope-migration.ts";
 import { parseSnapshot } from "./session-contract.ts";
 import {
+  savePiTranscript,
   saveSession,
   listAvailableProjects,
   searchWorkspace,
@@ -30,10 +31,9 @@ import {
   setupScope,
 } from "./shared-index.ts";
 import { bulkIngestTranscripts } from "./transcript-bulk.ts";
-import { readTranscriptSnapshot } from "./transcript-log.ts";
 
-const help = `${APP_NAME} ingest [--pi SESSION.jsonl] [--scope PROJECT/SCOPE]
-  Reads a v${SNAPSHOT.version} snapshot on stdin without a transcript flag. --scope sets the logical destination.
+const help = `${APP_NAME} ingest [--pi SESSION.jsonl [--include-tools]] [--scope PROJECT/SCOPE]
+  Reads a v${SNAPSHOT.version} or v${SNAPSHOT.timelineVersion} snapshot on stdin without a transcript flag. --scope sets the logical destination.
 ${APP_NAME} ingest --pi-dir DIRECTORY [--map MAPPINGS.json] [--apply]
   Preview by default. --apply requires every selected session to be mapped and readable.
 ${APP_NAME} mcp                         # Current project's ${MCP.tools.query} over stdio
@@ -91,10 +91,15 @@ async function ingest(state: string, args: string[]) {
   if (args[0] === "--pi-dir") return ingestDirectory(state, args.slice(1));
   let file: string | undefined;
   let target: Scope | undefined;
-  for (let i = 0; i < args.length; i += 2) {
-    const value = args[i + 1];
-    if (!value || value.startsWith("--")) return usage();
+  let includeTools = false;
+  for (let i = 0; i < args.length; i++) {
     const flag = args[i];
+    if (flag === "--include-tools" && !includeTools) {
+      includeTools = true;
+      continue;
+    }
+    const value = args[++i];
+    if (!value || value.startsWith("--")) return usage();
     if (flag === "--pi" && file === undefined) {
       file = value;
     } else if (flag === "--scope" && target === undefined) {
@@ -103,9 +108,9 @@ async function ingest(state: string, args: string[]) {
       target = parseScope({ project, scope });
     } else return usage();
   }
-  const snapshot = file
-    ? await readTranscriptSnapshot(file)
-    : parseSnapshot(await readInput());
+  if (includeTools && !file) return usage();
+  if (file) return savePiTranscript(state, file, target, { includeTools });
+  const snapshot = parseSnapshot(await readInput());
   const scope = target ?? resolveScope(snapshot.cwd);
   return scope
     ? saveSession(state, scope, snapshot)

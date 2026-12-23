@@ -11,6 +11,7 @@ import {
   type Scope,
   existingProjectMarker,
   listProjects,
+  matchesScope,
   parseScope,
   readMarker,
   registerProject,
@@ -25,11 +26,16 @@ import {
   object,
 } from "./session-contract.ts";
 import {
+  hasSessionToolTimeline,
   indexScopeSnapshot,
   indexToolOutput,
+  indexToolResults,
   queryProject,
 } from "./sessions.ts";
 import type { prepareToolOutput } from "./tool-outputs.ts";
+import type { ArchiveResult, ArchivedResult } from "./tool-result-archive.ts";
+import { archiveTranscriptResults } from "./transcript-archive.ts";
+import { readTranscriptSnapshot } from "./transcript-log.ts";
 
 function sharedUrl(state: string) {
   const url =
@@ -105,10 +111,10 @@ async function callShared(
 }
 
 function indexArgs(selection: Scope, snapshot: SessionSnapshot) {
-  const { version, sessionId, messages } = snapshot;
+  const { version, sessionId, messages, toolTimeline } = snapshot;
   return {
     selection: parseScope(selection),
-    snapshot: { version, sessionId, messages },
+    snapshot: { version, sessionId, messages, ...(toolTimeline ? { toolTimeline } : {}) },
   };
 }
 
@@ -136,6 +142,69 @@ export async function saveSession(
   )
     return { ...scope, status, messages };
   throw new Error("invalid shared pi-session-search indexing result");
+}
+
+async function archiveResultBatch(
+  state: string,
+  selection: Scope,
+  sessionId: string,
+  results: ArchiveResult[],
+): Promise<ArchivedResult[]> {
+  const url = sharedUrl(state);
+  if (!url) return indexToolResults(state, selection, sessionId, results);
+  const data = object(await callShared(url, MCP.tools.archiveOutputs, { selection: parseScope(selection), sessionId, results }));
+  if (!Array.isArray(data.archived)) throw new Error("invalid shared tool archive result");
+  const expected = new Set(results.map((r) => r.entryId));
+  return data.archived.map((value) => {
+    const item = object(value);
+    const entryId = identifier(item.entryId);
+    const ref = object(item.outputRef);
+    const scope = parseScope(ref);
+    if (!expected.delete(entryId) || !sameScope(scope, selection))
+      throw new Error("unexpected shared tool archive reference");
+    return { entryId, outputRef: { ...scope, id: identifier(ref.id) } };
+  });
+}
+
+export async function savePiTranscript(
+  state: string,
+  file: string,
+  target?: Scope,
+  options: { includeTools?: boolean; requireMatchingScope?: boolean } = {},
+) {
+  let selected: Scope | null | undefined;
+  const select = (cwd: string) => {
+    if (selected !== undefined) return selected;
+    selected = target && options.requireMatchingScope && !matchesScope(cwd, target)
+      ? null : target ?? resolveScope(cwd);
+    return selected;
+  };
+  const snapshot = await readTranscriptSnapshot(file, {
+    includeTools: options.includeTools,
+    archive: async (snapshot, bodies) => {
+      const scope = select(snapshot.cwd);
+      if (!scope) return;
+      await archiveTranscriptResults(snapshot, bodies, (results) =>
+        archiveResultBatch(state, scope, snapshot.sessionId, results),
+      );
+    },
+  });
+  const scope = select(snapshot.cwd);
+  return scope ? saveSession(state, scope, snapshot) : { status: "unregistered" as const };
+}
+
+export async function storedToolTimeline(state: string, selection: Scope, sessionId: string) {
+  const url = sharedUrl(state);
+  if (!url) return hasSessionToolTimeline(state, selection, sessionId);
+  const data = object(await callShared(
+    url,
+    MCP.tools.hasToolTimeline,
+    { selection: parseScope(selection), sessionId: identifier(sessionId) },
+    AbortSignal.timeout(TOOL_OUTPUT.writeTimeoutMs),
+  ));
+  if (typeof data.enabled !== "boolean" || data.archiveResults !== true)
+    throw new Error("shared server does not support tool result archiving");
+  return data.enabled;
 }
 
 export async function saveToolOutput(

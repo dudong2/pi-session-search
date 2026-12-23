@@ -26,7 +26,7 @@ export const MCP = {
   maxPort: 65535,
   path: "/mcp",
   protocolVersion: "2025-11-25",
-  serverVersion: "0.0.1",
+  serverVersion: "0.0.2",
   requestTimeoutMs: 10_000,
   // JSON escaping can use up to six bytes per byte of searchable text.
   maxBodyBytes: 224 * MIB,
@@ -34,6 +34,8 @@ export const MCP = {
     query: "session_query",
     ingest: "session_ingest",
     saveOutput: "session_save_output",
+    archiveOutputs: "session_archive_tool_results",
+    hasToolTimeline: "session_has_tool_timeline",
     projects: "session_projects",
     allocateScope: "session_allocate_scope",
   },
@@ -70,9 +72,9 @@ export const TOOL_OUTPUT = {
   captureLines: 300,
   previewCharacters: 768,
   maxBytes: MIB,
-  maxScopeBytes: 32 * MIB,
-  retentionMs: 7 * 24 * 60 * 60 * 1000,
   writeTimeoutMs: 1500,
+  archiveBatchEntries: 128,
+  archiveBatchBytes: 4 * MIB,
 } as const;
 
 export const TRANSCRIPT = {
@@ -83,8 +85,20 @@ export const TRANSCRIPT = {
   readChunkBytes: 64 * KIB,
 } as const;
 
+export const TOOL_TIMELINE = {
+  inlineBytes: 4 * KIB,
+  inlineLines: 60,
+  previewBytes: 512,
+  sessionBytes: 256 * KIB,
+  maxEvents: TRANSCRIPT.maxEntries,
+  queryEntries: 64,
+  queryEvents: 40,
+  queryBytes: 12 * KIB,
+} as const;
+
 export const SNAPSHOT = {
   version: 2,
+  timelineVersion: 3,
   maxTextBytes: 32 * MIB,
   maxMessages: 50_000,
 } as const;

@@ -192,6 +192,7 @@ test("real Pi loader indexes persisted sessions and drops old Hindsight context 
     "KEEP_OTHER_EXTENSION",
     false,
   );
+  await runner.emit({ type: "session_start", reason: "resume" });
   const context = persisted.buildSessionContext().messages;
   assert.match(JSON.stringify(context), /OLD_REMOTE_SNAPSHOT/);
   const filtered = await runner.emitContext(context);
@@ -214,7 +215,18 @@ test("real Pi loader indexes persisted sessions and drops old Hindsight context 
     assert.ok(first?.type === "text");
     return JSON.parse(first.text);
   };
-  assert.equal((await query("세션")).hits.length, 1);
+  const hits = (await query("세션")).hits;
+  assert.equal(hits.length, 1);
+  const around = await tool.execute(
+    "query",
+    { mode: "around", ref: hits[0].ref, includeTools: true },
+    undefined,
+    undefined,
+    runner.createToolContext("query", undefined),
+  );
+  const first = around.content[0];
+  assert.ok(first?.type === "text");
+  assert.equal(JSON.parse(first.text).timeline, null);
   const ephemeral = SessionManager.inMemory(cwd);
   const { runner: transient } = await setup(ephemeral);
   ephemeral.appendMessage({
@@ -231,8 +243,24 @@ test("Pi replaces large shell output after it can be searched and read in pages"
   registerScope(state, { project: "foo", scope: "src" }, cwd);
   const persisted = SessionManager.create(cwd, logs);
   const { runner, tool } = await setup(persisted);
+  await runner.emit({ type: "session_start", reason: "startup" });
+  persisted.appendMessage({ role: "user", content: "Run the tests", timestamp: Date.now() });
   const output = `password=test-secret\n${"log output\n".repeat(1500)}FIND_THE_MIDDLE\n${"log output\n".repeat(1500)}DONE`;
   const input = { command: "npm test" };
+  const toolCallId = "call_large|fc_large";
+  const assistant = {
+    role: "assistant",
+    api: "openai-responses",
+    provider: "openai",
+    model: "test-model",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    timestamp: Date.now(),
+  } as const;
+  const callEntryId = persisted.appendMessage({
+    ...assistant,
+    stopReason: "toolUse",
+    content: [{ type: "text", text: "Starting" }, { type: "toolCall", id: toolCallId, name: "bash", arguments: input }],
+  });
   const bash = createBashToolDefinition(cwd, {
     operations: {
       async exec(_command, _cwd, { onData }) {
@@ -255,7 +283,7 @@ test("Pi replaces large shell output after it can be searched and read in pages"
   const event = {
     type: "tool_result",
     toolName: "bash",
-    toolCallId: "large-result",
+    toolCallId,
     input,
     content: native.content,
     structuredContent: native.structuredContent,
@@ -298,6 +326,79 @@ test("Pi replaces large shell output after it can be searched and read in pages"
   );
   const outputRef = found.outputs[0].outputRef;
   assert.match(first.text, new RegExp(outputRef.id));
+  persisted.appendMessage({ role: "toolResult", toolName: "bash", toolCallId, content: [first], isError: false, timestamp: Date.now() });
+  const messageId = persisted.appendMessage({ ...assistant, stopReason: "stop", content: [{ type: "text", text: "Finished" }] });
+  await runner.emit({ type: "agent_settled", aborted: false });
+  const ref = { project: "foo", scope: "src", sessionId: persisted.getSessionId(), messageId };
+  const around = { mode: "around", ref, before: 1, after: 0 };
+  const withoutTools = await query(around);
+  assert.equal(Object.hasOwn(withoutTools, "timeline"), false);
+  const enriched = await query({ ...around, includeTools: true });
+  assert.deepEqual(enriched.messages, withoutTools.messages);
+  const [timelineCall, timelineResult] = enriched.timeline.entries.flatMap((entry: { events: unknown[] }) => entry.events);
+  assert.equal(timelineCall.outcome, "success");
+  assert.equal(timelineCall.toolCallId, toolCallId);
+  assert.equal(timelineResult.callEntryId, callEntryId);
+  assert.equal(timelineResult.output.storage, "reference");
+  assert.deepEqual(timelineResult.output.outputRef, outputRef);
+  assert.doesNotMatch(JSON.stringify(enriched.timeline), /npm test|test-secret|FIND_THE_MIDDLE/);
+
+  const file = persisted.getSessionFile();
+  assert.ok(file);
+  const mediumId = "call_medium|fc_medium";
+  const mediumText = Array.from({ length: 100 }, (_, i) => `${i} ${"x".repeat(94)} ${i === 99 ? "MEDIUM_UNIQUE_TAIL" : "data"}`).join("\n");
+  const mediumContent = [{ type: "text" as const, text: mediumText }];
+  persisted.appendMessage({ ...assistant, stopReason: "toolUse", content: [{ type: "toolCall", id: mediumId, name: "bash", arguments: input }] });
+  assert.equal(await runner.emitToolResult({ ...event, toolCallId: mediumId, structuredContent: undefined, content: mediumContent }), undefined);
+  persisted.appendMessage({ role: "toolResult", toolName: "bash", toolCallId: mediumId, content: mediumContent, isError: false, timestamp: Date.now() });
+  const mediumMessageId = persisted.appendMessage({ ...assistant, stopReason: "stop", content: [{ type: "text", text: "Medium result recorded" }] });
+  const raw = await readFile(file, "utf8");
+  await runner.emit({ type: "agent_settled", aborted: false });
+  await runner.emit({ type: "agent_settled", aborted: false });
+  assert.equal(await readFile(file, "utf8"), raw);
+  assert.ok(raw.includes(JSON.stringify(mediumText)));
+
+  const otherSession = SessionManager.create(cwd, logs);
+  assert.notEqual(otherSession.getSessionId(), persisted.getSessionId());
+  const other = await setup(otherSession);
+  const fromOther = async (args: Record<string, unknown>) => {
+    const result = await other.tool.execute("query", args, undefined, undefined, other.runner.createToolContext("query", undefined));
+    const content = result.content[0];
+    assert.ok(content?.type === "text");
+    return JSON.parse(content.text);
+  };
+  const mediumTimeline = await fromOther({ mode: "around", ref: { ...ref, messageId: mediumMessageId }, before: 0, after: 0, includeTools: true });
+  const mediumResult = mediumTimeline.timeline.entries.flatMap((e: { events: unknown[] }) => e.events).find((e: { kind: string }) => e.kind === "result");
+  assert.equal(mediumResult.output.storage, "reference");
+  assert.ok(mediumResult.output.preview.length < mediumText.length);
+  const mediumRef = mediumResult.output.outputRef;
+  const hits = await fromOther({ mode: "output", text: "MEDIUM_UNIQUE_TAIL" });
+  assert.deepEqual(hits.outputs.map((hit: { outputRef: unknown }) => hit.outputRef), [mediumRef]);
+  let restored = "";
+  let offset: number | null = 0;
+  while (offset !== null) {
+    const page = await fromOther({ mode: "output", outputRef: mediumRef, offset });
+    restored += page.output.text;
+    offset = page.output.nextOffset;
+  }
+  assert.equal(restored, mediumText);
+
+  const reopened = SessionManager.open(file, logs);
+  const { runner: resumed } = await setup(reopened);
+  await resumed.emit({ type: "session_start", reason: "resume" });
+  reopened.appendMessage({ ...assistant, stopReason: "toolUse", content: [{ type: "toolCall", id: "short|fc_short", name: "read", arguments: { path: "src/config.ts" } }] });
+  reopened.appendMessage({ role: "toolResult", toolName: "read", toolCallId: "short|fc_short", content: [{ type: "text", text: "read failed" }], isError: true, timestamp: Date.now() });
+  const resumedId = reopened.appendMessage({ ...assistant, stopReason: "stop", content: [{ type: "text", text: "Continued after reopen" }] });
+  await resumed.emit({ type: "agent_settled", aborted: false });
+  const resumedAround = await query({ mode: "around", ref: { ...ref, messageId: resumedId }, before: 0, after: 0, includeTools: true });
+  const [resumedCall, resumedResult] = resumedAround.timeline.entries.flatMap((entry: { events: unknown[] }) => entry.events);
+  assert.equal(resumedCall.outcome, "error");
+  assert.equal(resumedCall.path, "src/config.ts");
+  assert.equal(resumedResult.output.storage, "reference");
+  assert.equal(resumedResult.output.text, "read failed");
+  const archivedError = await query({ mode: "output", outputRef: resumedResult.output.outputRef });
+  assert.equal(archivedError.output.text, "read failed");
+  assert.equal(archivedError.output.isError, true);
   const page = await query({ mode: "output", outputRef });
   assert.match(page.output.text, /^password=\[REDACTED\]/);
   assert.ok(page.output.nextOffset > 0);

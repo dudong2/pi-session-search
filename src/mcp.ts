@@ -18,8 +18,10 @@ import { allocateScope, listProjects } from "./projects.ts";
 import { queryDescription, queryFields } from "./query-parameters.ts";
 import { parseIndexSnapshot } from "./session-contract.ts";
 import {
+  hasSessionToolTimeline,
   indexScopeSnapshot,
   indexToolOutput,
+  indexToolResults,
   queryProject,
 } from "./sessions.ts";
 import { searchWorkspace } from "./shared-index.ts";
@@ -29,6 +31,7 @@ const query = z.strictObject(
     {
       String: ({ minLength, maxLength, description }) =>
         z.string().min(minLength).max(maxLength).meta({ description }),
+      Boolean: ({ description }) => z.boolean().meta({ description }),
       Integer: ({ minimum, maximum, description }) =>
         z.number().int().min(minimum).max(maximum).meta({ description }),
       Object: (fields, { description }) =>
@@ -40,11 +43,14 @@ const query = z.strictObject(
 );
 const projectKey = z.string().max(PROJECT.maxKeyLength);
 const selection = z.strictObject({ project: projectKey, scope: projectKey });
-const snapshot = z.strictObject({
-  version: z.literal(SNAPSHOT.version),
+const snapshotFields = {
   sessionId: z.string().max(MAX_IDENTIFIER_LENGTH),
   messages: z.array(z.unknown()).max(SNAPSHOT.maxMessages),
-});
+};
+const snapshot = z.discriminatedUnion("version", [
+  z.strictObject({ ...snapshotFields, version: z.literal(SNAPSHOT.version) }),
+  z.strictObject({ ...snapshotFields, version: z.literal(SNAPSHOT.timelineVersion), toolTimeline: z.unknown() }),
+]);
 
 function result(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
@@ -80,12 +86,38 @@ function createServerTools(state: string) {
           tool: z.string().max(MAX_IDENTIFIER_LENGTH),
           text: z.string().min(1).max(TOOL_OUTPUT.maxBytes),
           isError: z.boolean().optional(),
+          call: z.strictObject({
+            entryId: z.string().max(MAX_IDENTIFIER_LENGTH),
+            toolCallId: z.string().max(MAX_IDENTIFIER_LENGTH),
+          }).optional(),
         }),
       }),
       annotations: { openWorldHint: false },
     },
     ({ selection, output }) =>
       result(indexToolOutput(state, selection, output)),
+  );
+  server.registerTool(
+    MCP.tools.archiveOutputs,
+    {
+      description: "Resolve or archive recorded tool results by Pi result entry. Used by pi-session-search adapters.",
+      inputSchema: z.strictObject({
+        selection,
+        sessionId: z.string().max(MAX_IDENTIFIER_LENGTH),
+        results: z.array(z.strictObject({
+          entryId: z.string().max(MAX_IDENTIFIER_LENGTH),
+          callEntryId: z.string().max(MAX_IDENTIFIER_LENGTH),
+          toolCallId: z.string().max(MAX_IDENTIFIER_LENGTH),
+          tool: z.string().max(MAX_IDENTIFIER_LENGTH),
+          isError: z.boolean(),
+          at: z.string().max(40),
+          text: z.string().min(1).max(TOOL_OUTPUT.maxBytes).optional(),
+          outputRef: selection.extend({ id: z.string().max(MAX_IDENTIFIER_LENGTH) }).optional(),
+        })).max(TOOL_OUTPUT.archiveBatchEntries),
+      }),
+      annotations: { idempotentHint: true, openWorldHint: false },
+    },
+    ({ selection, sessionId, results }) => result({ archived: indexToolResults(state, selection, sessionId, results) }),
   );
   server.registerTool(
     MCP.tools.ingest,
@@ -108,6 +140,18 @@ function createServerTools(state: string) {
           { preserveExisting: input.preserveExisting },
         ),
       ),
+  );
+  server.registerTool(
+    MCP.tools.hasToolTimeline,
+    {
+      description: "Check if a session already records its tool timeline. Used by pi-session-search adapters.",
+      inputSchema: z.strictObject({
+        selection,
+        sessionId: z.string().max(MAX_IDENTIFIER_LENGTH),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    ({ selection, sessionId }) => result({ enabled: hasSessionToolTimeline(state, selection, sessionId), archiveResults: true }),
   );
   server.registerTool(
     MCP.tools.projects,

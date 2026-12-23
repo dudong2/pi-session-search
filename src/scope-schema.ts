@@ -32,6 +32,37 @@ export const TOOL_OUTPUT_TABLE_SQL = `
   );
 `;
 
+export const TOOL_OUTPUT_CALL_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS tool_output_calls (
+    output_id TEXT PRIMARY KEY NOT NULL, call_entry_id TEXT NOT NULL, tool_call_id TEXT NOT NULL,
+    FOREIGN KEY (output_id) REFERENCES tool_outputs(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS tool_output_call_entry ON tool_output_calls(call_entry_id, tool_call_id);
+`;
+
+export const TOOL_OUTPUT_RESULTS_SQL = `
+  CREATE TABLE IF NOT EXISTS tool_output_results (
+    session_id TEXT NOT NULL, result_entry_id TEXT NOT NULL, output_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (session_id, result_entry_id),
+    FOREIGN KEY (output_id) REFERENCES tool_outputs(id) ON DELETE CASCADE
+  );
+`;
+
+export const TOOL_TIMELINE_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS tool_timelines (
+    session_id TEXT PRIMARY KEY NOT NULL, digest TEXT NOT NULL,
+    public_digest TEXT NOT NULL, truncated INTEGER NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+  );
+  CREATE TABLE IF NOT EXISTS tool_timeline_entries (
+    session_id TEXT NOT NULL, entry_id TEXT NOT NULL, parent_id TEXT,
+    at TEXT NOT NULL, events TEXT NOT NULL,
+    PRIMARY KEY (session_id, entry_id),
+    FOREIGN KEY (session_id) REFERENCES tool_timelines(session_id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS tool_timeline_parent ON tool_timeline_entries(session_id, parent_id);
+`;
+
 export function scopeSchemaState(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version;
   if (version === SCOPE_SCHEMA_VERSION) return "current";
