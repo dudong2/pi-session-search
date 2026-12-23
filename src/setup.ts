@@ -14,7 +14,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { APP_NAME, ENV, INSTALL, MCP, STORAGE } from "./constants.ts";
+import { APP_NAME, ENV, INSTALL, MCP, PREVIOUS, STORAGE } from "./constants.ts";
 import { migrateScopeDatabases } from "./scope-migration.ts";
 import { object } from "./session-contract.ts";
 
@@ -29,7 +29,7 @@ function writeText(file: string, text: string): void {
   if (currentText(file) === text) return;
   const dir = dirname(file);
   mkdirSync(dir, { recursive: true, mode: STORAGE.directoryMode });
-  const temp = mkdtempSync(join(dir, ".session-search-setup-"));
+  const temp = mkdtempSync(join(dir, `.${APP_NAME}-setup-`));
   const pending = join(temp, "config");
   try {
     writeFileSync(pending, text, { mode: STORAGE.fileMode });
@@ -71,11 +71,13 @@ function command(program: string, args: string[]) {
     );
 }
 
-function isSessionSearchPackage(source: unknown, settings: string): boolean {
+function isPiSessionSearchPackage(source: unknown, settings: string): boolean {
   if (typeof source !== "string") return false;
+  const names = [INSTALL.packageName, PREVIOUS.packageName];
   if (
-    source === `npm:${INSTALL.packageName}` ||
-    source.startsWith(`npm:${INSTALL.packageName}@`)
+    names.some(
+      (name) => source === `npm:${name}` || source.startsWith(`npm:${name}@`),
+    )
   )
     return true;
   const repo = source
@@ -86,16 +88,16 @@ function isSessionSearchPackage(source: unknown, settings: string): boolean {
     )
     .split("@", 1)[0]
     ?.replace(/\.git$/, "");
-  if (repo === INSTALL.repository) return true;
+  if (repo === INSTALL.repository || repo === PREVIOUS.repository) return true;
   if (!/^(?:[./~]|[A-Za-z]:[\\/])/.test(source)) return false;
   try {
     const local = source.startsWith("~/")
       ? join(homedir(), source.slice(2))
       : resolve(dirname(settings), source);
-    return (
-      object(JSON.parse(readFileSync(join(local, "package.json"), "utf8")))
-        .name === INSTALL.packageName
+    const { name } = object(
+      JSON.parse(readFileSync(join(local, "package.json"), "utf8")),
     );
+    return names.some((candidate) => name === candidate);
   } catch {
     return false;
   }
@@ -105,7 +107,7 @@ function configurePi(settings: string, packagePath: string) {
   const data = readConfig(settings);
   const packages = list(data.packages).filter((entry) => {
     const source = typeof entry === "string" ? entry : object(entry).source;
-    return !isSessionSearchPackage(source, settings);
+    return !isPiSessionSearchPackage(source, settings);
   });
   return { ...data, packages: [...packages, packagePath] };
 }
@@ -176,7 +178,7 @@ async function waitForServer(url: string) {
     }
     await setTimeout(INSTALL.probeIntervalMs);
   } while (Date.now() < deadline);
-  throw new Error(`the session-search MCP server did not start at ${url}`);
+  throw new Error(`the ${APP_NAME} MCP server did not start at ${url}`);
 }
 
 async function installServer(
@@ -249,6 +251,14 @@ export async function setup(
     },
   };
   if (dryRun) return plan;
+  const previousService = `gui/${process.getuid?.()}/${PREVIOUS.launchAgent}`;
+  if (
+    spawnSync("launchctl", ["print", previousService], { stdio: "ignore" })
+      .status === 0
+  )
+    throw new Error(
+      `the old MCP server is still running; run launchctl bootout ${previousService} before setup`,
+    );
   if (migrateScopeDatabases(state, false).pending.length)
     throw new Error(
       `scope databases require migration; run ${APP_NAME} migrate --apply`,

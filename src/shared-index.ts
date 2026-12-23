@@ -1,5 +1,12 @@
 import { basename, join } from "node:path";
-import { ENV, MCP, PROJECT, STORAGE, TOOL_OUTPUT } from "./constants.ts";
+import {
+  ENV,
+  MCP,
+  PREVIOUS,
+  PROJECT,
+  STORAGE,
+  TOOL_OUTPUT,
+} from "./constants.ts";
 import {
   type Scope,
   existingProjectMarker,
@@ -27,6 +34,7 @@ import type { prepareToolOutput } from "./tool-outputs.ts";
 function sharedUrl(state: string) {
   const url =
     process.env[ENV.mcpUrl] ??
+    process.env[PREVIOUS.mcpUrlEnv] ??
     readMarker(join(state, STORAGE.endpointSettings), PROJECT.maxMarkerBytes)
       ?.marker.url;
   if (!url) return;
@@ -68,10 +76,10 @@ function mcpResult(input: unknown): unknown {
   const reply = object(input);
   const result = object(reply.result);
   if (result.isError || !Array.isArray(result.content))
-    throw new Error("shared session-search MCP tool failed");
+    throw new Error("shared pi-session-search MCP tool failed");
   const block = object(result.content[0]);
   if (block.type !== "text" || typeof block.text !== "string")
-    throw new Error("invalid shared session-search MCP result");
+    throw new Error("invalid shared pi-session-search MCP result");
   return JSON.parse(block.text);
 }
 
@@ -91,7 +99,7 @@ async function callShared(
   });
   if (!response.ok)
     throw new Error(
-      `shared session-search MCP returned HTTP ${response.status}`,
+      `shared pi-session-search MCP returned HTTP ${response.status}`,
     );
   return mcpResult(await response.json());
 }
@@ -127,7 +135,7 @@ export async function saveSession(
     typeof messages === "number"
   )
     return { ...scope, status, messages };
-  throw new Error("invalid shared session-search indexing result");
+  throw new Error("invalid shared pi-session-search indexing result");
 }
 
 export async function saveToolOutput(
@@ -180,7 +188,7 @@ export async function listAvailableProjects(
   if (!url) return listProjects(state);
   const result = await callShared(url, MCP.tools.projects, {});
   if (!Array.isArray(result))
-    throw new Error("invalid shared session-search project list");
+    throw new Error("invalid shared pi-session-search project list");
   return result;
 }
 

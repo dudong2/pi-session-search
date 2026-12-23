@@ -20,7 +20,9 @@ import {
   resolveScope,
 } from "../src/projects.ts";
 
-const entry = fileURLToPath(new URL("../session-search.ts", import.meta.url));
+const entry = fileURLToPath(
+  new URL("../pi-session-search.ts", import.meta.url),
+);
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "local-session-pi-"));
@@ -32,15 +34,15 @@ async function fixture(t: TestContext) {
     "state",
   ].map((name) => join(dir, name)) as [string, string, string, string];
   await Promise.all([mkdir(cwd), mkdir(agentDir), mkdir(logs)]);
-  const oldState = process.env.SESSION_SEARCH_STATE_DIR;
-  const oldUrl = process.env.SESSION_SEARCH_MCP_URL;
-  process.env.SESSION_SEARCH_STATE_DIR = state;
-  delete process.env.SESSION_SEARCH_MCP_URL;
+  const oldState = process.env.PI_SESSION_SEARCH_STATE_DIR;
+  const oldUrl = process.env.PI_SESSION_SEARCH_MCP_URL;
+  process.env.PI_SESSION_SEARCH_STATE_DIR = state;
+  delete process.env.PI_SESSION_SEARCH_MCP_URL;
   t.after(() => {
-    if (oldState === undefined) delete process.env.SESSION_SEARCH_STATE_DIR;
-    else process.env.SESSION_SEARCH_STATE_DIR = oldState;
-    if (oldUrl === undefined) delete process.env.SESSION_SEARCH_MCP_URL;
-    else process.env.SESSION_SEARCH_MCP_URL = oldUrl;
+    if (oldState === undefined) delete process.env.PI_SESSION_SEARCH_STATE_DIR;
+    else process.env.PI_SESSION_SEARCH_STATE_DIR = oldState;
+    if (oldUrl === undefined) delete process.env.PI_SESSION_SEARCH_MCP_URL;
+    else process.env.PI_SESSION_SEARCH_MCP_URL = oldUrl;
   });
   const setup = async (sessionManager: SessionManager) => {
     const cwd = sessionManager.getCwd();
@@ -263,7 +265,7 @@ test("Pi replaces large shell output after it can be searched and read in pages"
   const clipped = await runner.emitToolResult(event);
   const first = clipped?.content?.[0];
   assert.ok(first?.type === "text");
-  assert.match(first.text, /\[session-search output\]/);
+  assert.match(first.text, /\[pi-session-search output\]/);
   assert.match(first.text, /password=\[REDACTED\]/);
   assert.doesNotMatch(first.text, /test-secret|FIND_THE_MIDDLE/);
   assert.match(first.text, /DONE$/);
@@ -411,7 +413,7 @@ test("Pi expands search only via the user command and clears the choice on sessi
     return JSON.parse(first.text).hits;
   };
   assert.deepEqual(await run(), []);
-  const command = runner.getCommand("session-search-projects");
+  const command = runner.getCommand("pi-session-search-projects");
   assert.ok(command);
   await command.handler("bar", runner.createCommandContext());
   assert.equal((await run())[0].ref.project, "bar");

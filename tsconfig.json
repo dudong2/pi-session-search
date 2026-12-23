@@ -12,5 +12,5 @@
     "noUncheckedIndexedAccess": true,
     "types": ["node"]
   },
-  "include": ["session-search.ts", "src/**/*.ts", "tests/**/*.ts"]
+  "include": ["pi-session-search.ts", "src/**/*.ts", "tests/**/*.ts"]
 }

@@ -11,7 +11,7 @@ const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const at = "2026-12-10T12:00:00.000Z";
 
 function fixture(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "session-search-migrate-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-session-search-migrate-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, "state");
   const cwd = join(root, "checkout");
@@ -19,9 +19,9 @@ function fixture(t: TestContext) {
   registerScope(state, { project: "sample", scope: "first" }, cwd);
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    SESSION_SEARCH_STATE_DIR: state,
+    PI_SESSION_SEARCH_STATE_DIR: state,
   };
-  delete env.SESSION_SEARCH_MCP_URL;
+  delete env.PI_SESSION_SEARCH_MCP_URL;
   const run = (args: string[], input?: object) => spawnSync(process.execPath, [cli, ...args], {
     cwd, env, encoding: "utf8", input: input && JSON.stringify(input),
   });

@@ -20,7 +20,7 @@ import { querySessions } from "./session-fixtures.ts";
 const at = "2026-12-10T12:00:00.000Z";
 
 function fixture(t: TestContext) {
-  const dir = mkdtempSync(join(tmpdir(), "session-search-bulk-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-session-search-bulk-"));
   const state = join(dir, "state");
   const sessions = join(dir, "logs");
   const current = join(dir, "checkout");
@@ -51,7 +51,7 @@ function ingest(state: string, cwd: string, ...args: string[]) {
     {
       cwd,
       encoding: "utf8",
-      env: { ...process.env, SESSION_SEARCH_STATE_DIR: state },
+      env: { ...process.env, PI_SESSION_SEARCH_STATE_DIR: state },
     },
   );
 }

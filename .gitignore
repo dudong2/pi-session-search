@@ -1,4 +1,5 @@
 node_modules/
 coverage/
 dist/
+.pi-session-search.json
 .session-search.json

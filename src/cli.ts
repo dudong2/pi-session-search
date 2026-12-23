@@ -135,16 +135,16 @@ async function run(args: string[]) {
   }
   if (command === "ingest") return ingest(state, args.slice(1));
   if (command === "mcp" && args.length === 1) {
-    const { serveSessionSearch } = await import("./mcp.ts");
-    serveSessionSearch(state, process.cwd());
+    const { servePiSessionSearch } = await import("./mcp.ts");
+    servePiSessionSearch(state, process.cwd());
     return;
   }
   if (command === "mcp" && action === "--http" && args.length <= 3) {
     if (value !== undefined && !/^\d{1,5}$/.test(value)) return usage();
     const port = Number(value ?? MCP.port);
     if (port > MCP.maxPort) return usage();
-    const { serveSharedSessionSearch } = await import("./mcp.ts");
-    serveSharedSessionSearch(state, port);
+    const { serveSharedPiSessionSearch } = await import("./mcp.ts");
+    serveSharedPiSessionSearch(state, port);
     return;
   }
   if (command === "query") {

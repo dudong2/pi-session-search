@@ -72,7 +72,7 @@ function createServerTools(state: string) {
     MCP.tools.saveOutput,
     {
       description:
-        "Store a large tool result for bounded retrieval. Used by session-search adapters.",
+        "Store a large tool result for bounded retrieval. Used by pi-session-search adapters.",
       inputSchema: z.strictObject({
         selection,
         output: z.strictObject({
@@ -91,7 +91,7 @@ function createServerTools(state: string) {
     MCP.tools.ingest,
     {
       description:
-        "Store a complete, projected session snapshot in the specified project and scope. Used by session-search adapters.",
+        "Store a complete, projected session snapshot in the specified project and scope. Used by pi-session-search adapters.",
       inputSchema: z.strictObject({
         selection,
         snapshot,
@@ -138,7 +138,7 @@ function createServerTools(state: string) {
   return server;
 }
 
-export function serveSessionSearch(state: string, cwd: string) {
+export function servePiSessionSearch(state: string, cwd: string) {
   serveStdio(() => {
     const server = new McpServer({
       name: APP_NAME,
@@ -168,7 +168,7 @@ async function requestBody(request: IncomingMessage) {
   return Buffer.concat(chunks, size);
 }
 
-export function serveSharedSessionSearch(state: string, port: number) {
+export function serveSharedPiSessionSearch(state: string, port: number) {
   const listener = createServer(async (request, response) => {
     const address = listener.address();
     if (!address || typeof address === "string") {

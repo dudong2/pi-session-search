@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type TSchema, Type } from "typebox";
-import { MCP, QUERY, TOOL_OUTPUT } from "./constants.ts";
+import { MCP, PREVIOUS, QUERY, TOOL_OUTPUT } from "./constants.ts";
 import {
   type SearchContext,
   configureProject,
@@ -34,7 +34,7 @@ async function indexCompletedPiSession(
   }
 }
 
-export default function sessionSearch(pi: ExtensionAPI) {
+export default function piSessionSearch(pi: ExtensionAPI) {
   const session = searchSession();
   const warnings = indexWarnings();
   pi.on("session_start", (event, ctx) => {
@@ -61,6 +61,7 @@ export default function sessionSearch(pi: ExtensionAPI) {
     if (
       !isLargeToolOutput(text, visibleBytes) ||
       text.includes(TOOL_OUTPUT.receipt) ||
+      text.includes(PREVIOUS.receipt) ||
       text.includes(TOOL_OUTPUT.piContextReceipt)
     )
       return;

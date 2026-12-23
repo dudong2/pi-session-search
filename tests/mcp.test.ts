@@ -27,7 +27,7 @@ const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 test("stdio MCP searches indexed history in the launch project", {
   timeout: 5000,
 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "session-search-stdio-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-session-search-stdio-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = join(dir, "checkout");
   const other = join(dir, "other");
@@ -54,9 +54,9 @@ test("stdio MCP searches indexed history in the launch project", {
   }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    SESSION_SEARCH_STATE_DIR: state,
+    PI_SESSION_SEARCH_STATE_DIR: state,
   };
-  delete env.SESSION_SEARCH_MCP_URL;
+  delete env.PI_SESSION_SEARCH_MCP_URL;
   const server = spawn(process.execPath, [cli, "mcp"], { cwd, env });
   t.after(() => server.kill());
   const reader = createInterface({ input: server.stdout })[
@@ -82,7 +82,7 @@ test("stdio MCP searches indexed history in the launch project", {
     capabilities: {},
     clientInfo: { name: "test", version: "1" },
   });
-  assert.equal(init.serverInfo.name, "session-search");
+  assert.equal(init.serverInfo.name, "pi-session-search");
   send("notifications/initialized");
   const { tools } = await request("tools/list");
   assert.deepEqual(
@@ -137,7 +137,7 @@ test("stdio MCP searches indexed history in the launch project", {
 test("shared MCP stores Pi sessions and tool output and reuses a marker from another path", {
   timeout: 15000,
 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "session-search-shared-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-session-search-shared-"));
   const cwd = join(dir, "original");
   const moved = join(dir, "moved");
   const clientState = join(dir, "client-state");
@@ -146,7 +146,7 @@ test("shared MCP stores Pi sessions and tool output and reuses a marker from ano
   mkdirSync(moved);
   const server = spawn(process.execPath, [cli, "mcp", "--http", "0"], {
     cwd: dir,
-    env: { ...process.env, SESSION_SEARCH_STATE_DIR: serverState },
+    env: { ...process.env, PI_SESSION_SEARCH_STATE_DIR: serverState },
   });
   t.after(async () => {
     if (server.exitCode === null && server.signalCode === null) {
@@ -167,9 +167,9 @@ test("shared MCP stores Pi sessions and tool output and reuses a marker from ano
   }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    SESSION_SEARCH_STATE_DIR: clientState,
+    PI_SESSION_SEARCH_STATE_DIR: clientState,
   };
-  delete env.SESSION_SEARCH_MCP_URL;
+  delete env.PI_SESSION_SEARCH_MCP_URL;
   mkdirSync(clientState, { mode: 0o700 });
   writeFileSync(join(clientState, "mcp.json"), JSON.stringify({ url }), {
     mode: 0o600,
@@ -264,15 +264,15 @@ test("shared MCP stores Pi sessions and tool output and reuses a marker from ano
     /harness/,
   );
 
-  const previousUrl = process.env.SESSION_SEARCH_MCP_URL;
-  delete process.env.SESSION_SEARCH_MCP_URL;
+  const previousUrl = process.env.PI_SESSION_SEARCH_MCP_URL;
+  delete process.env.PI_SESSION_SEARCH_MCP_URL;
   let outputRef: OutputRef;
   try {
     await saveSession(clientState, selection, { ...snapshot, cwd });
     outputRef = await saveToolOutput(clientState, selection, input);
   } finally {
-    if (previousUrl === undefined) delete process.env.SESSION_SEARCH_MCP_URL;
-    else process.env.SESSION_SEARCH_MCP_URL = previousUrl;
+    if (previousUrl === undefined) delete process.env.PI_SESSION_SEARCH_MCP_URL;
+    else process.env.PI_SESSION_SEARCH_MCP_URL = previousUrl;
   }
   const found = await run(["query"], { mode: "search", text: "needle" }, moved);
   const ref = {

@@ -30,6 +30,8 @@ import {
   rememberScopeSkip,
   resolveScope,
   scopeIndexDirectory,
+  stateDirectory,
+  suggestedProjectRoot,
 } from "../src/projects.ts";
 import type { SessionSnapshot } from "../src/session-contract.ts";
 import { ingestSession, querySessions } from "./session-fixtures.ts";
@@ -165,6 +167,53 @@ test("a copied scope marker works directly and registration preserves conflictin
   assert.equal(resolveScope(a)?.project, "wrong");
 });
 
+test("previous markers preserve scope boundaries and the new name takes precedence", (t) => {
+  const { a, state } = fixture(t);
+  const nested = join(a, "nested");
+  const child = join(nested, "child");
+  mkdirSync(child, { recursive: true });
+  registerScope(state, { project: "outer", scope: "outer" }, a);
+  const previous = join(nested, ".session-search.json");
+  writeFileSync(previous, JSON.stringify({ disabled: true }));
+  assert.equal(suggestedProjectRoot(child), realpathSync(nested));
+  assert.equal(resolveScope(child), null);
+
+  const scope = { project: "existing", scope: "nested" };
+  writeFileSync(previous, JSON.stringify(scope));
+  assert.deepEqual(resolveScope(child), {
+    ...scope,
+    root: realpathSync(nested),
+  });
+  assert.throws(
+    () => rememberScopeSkip(realpathSync(nested)),
+    /already exists/,
+  );
+  registerScope(state, scope, nested);
+  const marker = join(nested, ".pi-session-search.json");
+  assert.throws(() => readFileSync(marker), { code: "ENOENT" });
+
+  writeFileSync(marker, JSON.stringify({ disabled: true }));
+  assert.equal(resolveScope(child), null);
+});
+
+test("state directory prefers the new name but does not orphan old data", (t) => {
+  const { root, state } = fixture(t);
+  const env = { XDG_STATE_HOME: root };
+  const current = join(root, "pi-session-search");
+  const previous = join(root, "session-search");
+  assert.equal(stateDirectory(env), current);
+  mkdirSync(previous);
+  assert.equal(stateDirectory(env), previous);
+  mkdirSync(current);
+  assert.equal(stateDirectory(env), current);
+  const legacyOverride = { ...env, SESSION_SEARCH_STATE_DIR: previous };
+  assert.equal(stateDirectory(legacyOverride), previous);
+  assert.equal(
+    stateDirectory({ ...legacyOverride, PI_SESSION_SEARCH_STATE_DIR: state }),
+    state,
+  );
+});
+
 test("CLI searches an existing index from a copied marker without registering the new path", (t) => {
   const { a, b, state } = fixture(t);
   const selection = { project: "trusted", scope: "app" };
@@ -200,7 +249,7 @@ test("CLI searches an existing index from a copied marker without registering th
     {
       cwd: b,
       encoding: "utf8",
-      env: { ...process.env, SESSION_SEARCH_STATE_DIR: state },
+      env: { ...process.env, PI_SESSION_SEARCH_STATE_DIR: state },
       input: JSON.stringify(query),
     },
   );
@@ -551,7 +600,7 @@ test("legacy apply removes only verified markers after writing readable keys", (
   assert.deepEqual(result.removed, []);
   assert.equal(readFileSync(good, "utf8"), marker);
   assert.equal(resolveScope(a), null);
-  const migrated = join(a, ".session-search.json");
+  const migrated = join(a, ".pi-session-search.json");
   assert.throws(() => readFileSync(migrated), { code: "ENOENT" });
   const canonicalSource = realpathSync(good);
   assert.deepEqual(importLegacy(state, path, true).removed, [canonicalSource]);
@@ -617,7 +666,7 @@ test("CLI searches Pi logs and generic snapshots across roots of one project", (
       [new URL("../dist/cli.js", import.meta.url).pathname, ...args],
       {
         cwd: a,
-        env: { ...process.env, SESSION_SEARCH_STATE_DIR: state },
+        env: { ...process.env, PI_SESSION_SEARCH_STATE_DIR: state },
         input: input === undefined ? undefined : JSON.stringify(input),
         encoding: "utf8",
       },

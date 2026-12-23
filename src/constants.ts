@@ -1,12 +1,23 @@
 export const KIB = 1024;
 export const MIB = KIB * KIB;
 
-export const APP_NAME = "session-search";
+export const APP_NAME = "pi-session-search";
 
 export const ENV = {
-  stateDirectory: "SESSION_SEARCH_STATE_DIR",
+  stateDirectory: "PI_SESSION_SEARCH_STATE_DIR",
   xdgStateHome: "XDG_STATE_HOME",
-  mcpUrl: "SESSION_SEARCH_MCP_URL",
+  mcpUrl: "PI_SESSION_SEARCH_MCP_URL",
+} as const;
+
+export const PREVIOUS = {
+  appName: "session-search",
+  stateDirectoryEnv: "SESSION_SEARCH_STATE_DIR",
+  mcpUrlEnv: "SESSION_SEARCH_MCP_URL",
+  packageName: "@dudong2/session-search",
+  repository: "github.com/dudong2/session-search",
+  launchAgent: "com.github.dudong2.session-search",
+  marker: ".session-search.json",
+  receipt: "[session-search output]",
 } as const;
 
 export const MCP = {
@@ -15,7 +26,7 @@ export const MCP = {
   maxPort: 65535,
   path: "/mcp",
   protocolVersion: "2025-11-25",
-  serverVersion: "2.0.0",
+  serverVersion: "0.0.1",
   requestTimeoutMs: 10_000,
   // JSON escaping can use up to six bytes per byte of searchable text.
   maxBodyBytes: 224 * MIB,
@@ -29,9 +40,9 @@ export const MCP = {
 } as const;
 
 export const INSTALL = {
-  packageName: "@dudong2/session-search",
-  repository: "github.com/dudong2/session-search",
-  launchAgent: "com.github.dudong2.session-search",
+  packageName: `@dudong2/${APP_NAME}`,
+  repository: `github.com/dudong2/${APP_NAME}`,
+  launchAgent: `com.github.dudong2.${APP_NAME}`,
   piAgentEnv: "PI_CODING_AGENT_DIR",
   startupTimeoutMs: 10_000,
   probeIntervalMs: 100,
@@ -49,11 +60,11 @@ export const QUERY = {
   excerptLength: 480,
   excerptLead: 100,
   maxContextTextLength: 3500,
-  projectsCommand: "session-search-projects",
+  projectsCommand: `${APP_NAME}-projects`,
 } as const;
 
 export const TOOL_OUTPUT = {
-  receipt: "[session-search output]",
+  receipt: `[${APP_NAME} output]`,
   piContextReceipt: "[context-sidecar]",
   captureBytes: 24 * KIB,
   captureLines: 300,
@@ -83,7 +94,7 @@ export const MAX_CWD_LENGTH = 4096;
 export const MAX_STDIN_BYTES = 32 * MIB;
 
 export const PROJECT = {
-  marker: ".session-search.json",
+  marker: `.${APP_NAME}.json`,
   maxMarkerBytes: 4 * KIB,
   legacyMarker: ".pi-memory-scope.json",
   maxLegacyMarkerBytes: 16 * KIB,

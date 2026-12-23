@@ -17,7 +17,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { APP_NAME, ENV, PROJECT, STORAGE } from "./constants.ts";
+import { APP_NAME, ENV, PREVIOUS, PROJECT, STORAGE } from "./constants.ts";
 import { object } from "./session-contract.ts";
 
 export const SCOPE_MARKER = PROJECT.marker;
@@ -31,11 +31,15 @@ export function missing(e: unknown): boolean {
 }
 
 export function stateDirectory(env: NodeJS.ProcessEnv = process.env): string {
-  const dir =
-    env[ENV.stateDirectory] ??
-    join(env[ENV.xdgStateHome] || join(homedir(), ".local", "state"), APP_NAME);
+  const override = env[ENV.stateDirectory] ?? env[PREVIOUS.stateDirectoryEnv];
+  const base = env[ENV.xdgStateHome] || join(homedir(), ".local", "state");
+  const dir = override ?? join(base, APP_NAME);
   if (!isAbsolute(dir))
     throw new Error("session DB directory must be absolute");
+  if (override === undefined && !filePresent(dir)) {
+    const previous = join(base, PREVIOUS.appName);
+    if (filePresent(previous)) return previous;
+  }
   return dir;
 }
 
@@ -187,10 +191,17 @@ function gitBoundary(path: string): boolean {
   return filePresent(join(path, ".git"));
 }
 
+function hasScopeMarker(root: string): boolean {
+  return (
+    filePresent(join(root, SCOPE_MARKER)) ||
+    filePresent(join(root, PREVIOUS.marker))
+  );
+}
+
 export function suggestedProjectRoot(cwd: string): string {
   const start = directory(cwd);
   for (let path = start; ; path = dirname(path)) {
-    if (gitBoundary(path) || filePresent(join(path, SCOPE_MARKER))) return path;
+    if (gitBoundary(path) || hasScopeMarker(path)) return path;
     if (dirname(path) === path) return start;
   }
 }
@@ -234,17 +245,20 @@ export function readMarker(path: string, maxBytes: number) {
 }
 
 export function readScopeMarker(root: string): ScopeMarker | null {
-  const found = readMarker(join(root, SCOPE_MARKER), PROJECT.maxMarkerBytes);
+  const filename = filePresent(join(root, SCOPE_MARKER))
+    ? SCOPE_MARKER
+    : PREVIOUS.marker;
+  const found = readMarker(join(root, filename), PROJECT.maxMarkerBytes);
   if (!found) return null;
   const { marker } = found;
   if (Object.hasOwn(marker, "disabled")) {
     if (marker.disabled === true && Object.keys(marker).length === 1)
       return { disabled: true };
-    throw new Error(`invalid disabled ${SCOPE_MARKER}`);
+    throw new Error(`invalid disabled ${filename}`);
   }
   if (marker.projectId !== undefined && marker.project === undefined)
     throw new Error(
-      `old ${SCOPE_MARKER}; back it up and move it aside before registering the new keys`,
+      `old ${filename}; back it up and move it aside before registering the new keys`,
     );
   return parseScope(marker);
 }
@@ -254,7 +268,7 @@ function matchingMarker(binding: ScopeBinding): boolean {
   if (!found) return false;
   if ("disabled" in found)
     throw new Error(
-      `session search is disabled here; remove ${SCOPE_MARKER} before registering`,
+      `session search is disabled here; remove the project marker before registering`,
     );
   if (!sameScope(found, binding))
     throw new Error(
@@ -297,6 +311,11 @@ export function rememberScopeSkip(root: string): void {
   if (directory(root) !== root) throw new Error("scope root changed");
   if (parse(root).root === root)
     throw new Error("cannot mark a filesystem root");
+  const marker = readScopeMarker(root);
+  if (marker) {
+    if ("disabled" in marker) return;
+    throw new Error("a project marker already exists; it was not overwritten");
+  }
   try {
     createMarker(root, { disabled: true });
   } catch (e) {
@@ -331,7 +350,7 @@ export function* scopeRoots(cwd: string): Iterable<string> {
   for (;;) {
     yield path;
     // A nested repository or an unapproved nested scope must not inherit authorization.
-    if (gitBoundary(path) || filePresent(join(path, SCOPE_MARKER))) return;
+    if (gitBoundary(path) || hasScopeMarker(path)) return;
     const parent = dirname(path);
     if (parent === path) return;
     path = parent;

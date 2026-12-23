@@ -1,15 +1,15 @@
 {
-  "name": "@dudong2/session-search",
-  "version": "2.0.0",
+  "name": "@dudong2/pi-session-search",
+  "version": "0.0.1",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dudong2/session-search.git"
+    "url": "git+https://github.com/dudong2/pi-session-search.git"
   },
   "publishConfig": {
     "access": "public"
   },
   "files": [
-    "session-search.ts",
+    "pi-session-search.ts",
     "dist",
     "src",
     "THIRD_PARTY_NOTICES"
@@ -17,14 +17,14 @@
   "type": "module",
   "description": "Local, project-isolated session search for Pi",
   "bin": {
-    "session-search": "./dist/cli.js"
+    "pi-session-search": "./dist/cli.js"
   },
   "engines": {
     "node": ">=22.18"
   },
   "pi": {
     "extensions": [
-      "./session-search.ts"
+      "./pi-session-search.ts"
     ]
   },
   "scripts": {
