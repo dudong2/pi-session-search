@@ -384,8 +384,7 @@ test("Pi expands search only via the user command and clears the choice on sessi
   registerScope(state, { project: "foo", scope: "src" }, cwd);
   registerScope(state, { project: "bar", scope: "src" }, other);
   ingestSession(state, {
-    version: 1,
-    harness: "pi",
+    version: 2,
     sessionId: "one",
     cwd: other,
     messages: [

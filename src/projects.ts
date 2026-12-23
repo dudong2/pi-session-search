@@ -555,6 +555,21 @@ export function scopeIndexDirectory(
   );
 }
 
+export function indexedProjects(state: string): string[] {
+  const path = stateSubdirectory(state, [STORAGE.projectsDirectory], false);
+  if (!path) return [];
+  return readdirSync(path, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() &&
+        lstatSync(join(path, entry.name, STORAGE.scopesDirectory), {
+          throwIfNoEntry: false,
+        }),
+    )
+    .map((entry) => key(entry.name))
+    .sort();
+}
+
 export function indexedScopes(state: string, project: string): Scope[] {
   const path = stateSubdirectory(
     state,

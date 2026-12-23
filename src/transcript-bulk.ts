@@ -15,7 +15,6 @@ import {
 import { object, type SessionSnapshot } from "./session-contract.ts";
 import { saveSession } from "./shared-index.ts";
 import {
-  type TranscriptHarness,
   type TranscriptHeader,
   readTranscriptHeader,
   readTranscriptSnapshot,
@@ -105,14 +104,12 @@ async function readMappings(path: string | undefined): Promise<Mapping[]> {
 async function* sessionFiles(
   root: string,
   report: BulkResult,
-  depth: number,
 ): AsyncGenerator<string> {
   try {
     for await (const entry of await opendir(root)) {
       const path = join(root, entry.name);
       if (entry.isSymbolicLink()) report.skippedSymlinks++;
-      else if (entry.isDirectory() && depth > 0)
-        yield* sessionFiles(path, report, depth - 1);
+      else if (entry.isDirectory()) yield* sessionFiles(path, report);
       else if (entry.isFile() && entry.name.endsWith(".jsonl")) yield path;
       else if (entry.isFile() && entry.name.endsWith(".jsonl.gz"))
         report.issues.push({
@@ -156,8 +153,8 @@ function snapshotDigest(snapshot: SessionSnapshot): string {
   return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
 }
 
-async function readCandidate(harness: TranscriptHarness, candidate: Candidate) {
-  const snapshot = await readTranscriptSnapshot(harness, candidate.path);
+async function readCandidate(candidate: Candidate) {
+  const snapshot = await readTranscriptSnapshot(candidate.path);
   if (
     candidate.header.sessionId !== snapshot.sessionId ||
     candidate.header.cwd !== snapshot.cwd
@@ -168,7 +165,6 @@ async function readCandidate(harness: TranscriptHarness, candidate: Candidate) {
 
 async function applyCandidates(
   state: string,
-  harness: TranscriptHarness,
   candidates: Candidate[],
   report: BulkResult,
 ) {
@@ -177,7 +173,7 @@ async function applyCandidates(
     try {
       digests.set(
         candidate.path,
-        snapshotDigest(await readCandidate(harness, candidate)),
+        snapshotDigest(await readCandidate(candidate)),
       );
     } catch {
       report.issues.push({
@@ -190,7 +186,7 @@ async function applyCandidates(
   for (const candidate of candidates) {
     let reason = "session-changed-after-validation";
     try {
-      const snapshot = await readCandidate(harness, candidate);
+      const snapshot = await readCandidate(candidate);
       if (snapshotDigest(snapshot) !== digests.get(candidate.path))
         throw new Error("session changed");
       if (
@@ -219,7 +215,6 @@ async function applyCandidates(
 }
 
 export async function bulkIngestTranscripts(
-  harness: TranscriptHarness,
   state: string,
   root: string,
   mapFile: string | undefined,
@@ -250,15 +245,10 @@ export async function bulkIngestTranscripts(
   const pending = new Map<string, { cwd: string; count: number } & Scope>();
   const routes = new Map<string, Route | null>();
   const candidates = new Map<string, Candidate>();
-  // OMP keeps subagent transcripts and tool journals below each primary file's artifact tree.
-  for await (const path of sessionFiles(
-    directory(root),
-    report,
-    harness === "omp" ? 1 : Number.POSITIVE_INFINITY,
-  )) {
+  for await (const path of sessionFiles(directory(root), report)) {
     let head: TranscriptHeader | null;
     try {
-      head = await readTranscriptHeader(harness, path);
+      head = await readTranscriptHeader(path);
     } catch {
       report.issues.push({ path, reason: "unreadable-or-unsupported-header" });
       continue;
@@ -322,11 +312,6 @@ export async function bulkIngestTranscripts(
       report.issues.length ||
       !report.sessions
         ? "blocked"
-        : await applyCandidates(
-            state,
-            harness,
-            [...candidates.values()],
-            report,
-          );
+        : await applyCandidates(state, [...candidates.values()], report);
   return report;
 }

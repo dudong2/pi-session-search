@@ -15,9 +15,8 @@ export const MCP = {
   maxPort: 65535,
   path: "/mcp",
   protocolVersion: "2025-11-25",
-  serverVersion: "1.0.1",
+  serverVersion: "2.0.0",
   requestTimeoutMs: 10_000,
-  curlExitGraceMs: 1_000,
   // JSON escaping can use up to six bytes per byte of searchable text.
   maxBodyBytes: 224 * MIB,
   tools: {
@@ -34,7 +33,6 @@ export const INSTALL = {
   repository: "github.com/dudong2/session-search",
   launchAgent: "com.github.dudong2.session-search",
   piAgentEnv: "PI_CODING_AGENT_DIR",
-  extensionFile: "session-search.ts",
   startupTimeoutMs: 10_000,
   probeIntervalMs: 100,
 } as const;
@@ -67,7 +65,6 @@ export const TOOL_OUTPUT = {
 } as const;
 
 export const TRANSCRIPT = {
-  harnesses: ["pi", "omp"],
   maxLogBytes: 512 * MIB,
   maxRecordBytes: 16 * MIB,
   maxHeaderBytes: 64 * KIB,
@@ -76,7 +73,7 @@ export const TRANSCRIPT = {
 } as const;
 
 export const SNAPSHOT = {
-  version: 1,
+  version: 2,
   maxTextBytes: 32 * MIB,
   maxMessages: 50_000,
 } as const;

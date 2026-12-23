@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { QUERY, TOOL_OUTPUT } from "./constants.ts";
 import { type Scope, transaction } from "./projects.ts";
 import { redact } from "./redaction.ts";
+import { TOOL_OUTPUT_TABLE_SQL } from "./scope-schema.ts";
 import { identifier } from "./session-contract.ts";
 
 export type OutputRef = Scope & { id: string };
@@ -22,10 +23,9 @@ export function prepareToolOutput(input: {
   sessionId: unknown;
   tool: unknown;
   text: unknown;
-  harness?: unknown;
   isError?: unknown;
 }) {
-  const { text, harness = "pi", isError = false } = input;
+  const { text, isError = false } = input;
   if (
     typeof text !== "string" ||
     !text ||
@@ -33,13 +33,12 @@ export function prepareToolOutput(input: {
     Buffer.byteLength(text) > TOOL_OUTPUT.maxBytes
   )
     throw new Error("invalid tool output text");
-  if ((harness !== "pi" && harness !== "omp") || typeof isError !== "boolean")
-    throw new Error("invalid tool output source");
+  if (typeof isError !== "boolean")
+    throw new Error("invalid tool output error flag");
   return {
     sessionId: identifier(input.sessionId),
     tool: identifier(input.tool),
     text: redact(text),
-    harness,
     isError,
   };
 }
@@ -58,26 +57,11 @@ export function writeToolOutput(
     throw new Error("tool output exceeds the storage limit");
   const id = randomUUID();
   transaction(db, () => {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS tool_outputs (
-        id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, tool TEXT NOT NULL,
-        at TEXT NOT NULL, body TEXT NOT NULL, bytes INTEGER NOT NULL,
-        harness TEXT NOT NULL DEFAULT 'pi', is_error INTEGER NOT NULL DEFAULT 0
-      );
-    `);
-    const columns = outputColumns(db);
-    if (!columns.has("harness"))
-      db.exec(
-        "ALTER TABLE tool_outputs ADD COLUMN harness TEXT NOT NULL DEFAULT 'pi'",
-      );
-    if (!columns.has("is_error"))
-      db.exec(
-        "ALTER TABLE tool_outputs ADD COLUMN is_error INTEGER NOT NULL DEFAULT 0",
-      );
+    db.exec(TOOL_OUTPUT_TABLE_SQL);
     db.prepare("DELETE FROM tool_outputs WHERE at < ?").run(expirationCutoff());
     db.prepare(`
-      INSERT INTO tool_outputs (id, session_id, tool, at, body, bytes, harness, is_error)
-      VALUES (?,?,?,?,?,?,?,?)
+      INSERT INTO tool_outputs (id, session_id, tool, at, body, bytes, is_error)
+      VALUES (?,?,?,?,?,?,?)
     `).run(
       id,
       output.sessionId,
@@ -85,7 +69,6 @@ export function writeToolOutput(
       new Date().toISOString(),
       output.text,
       bytes,
-      output.harness,
       Number(output.isError),
     );
     db.prepare(`
@@ -100,21 +83,12 @@ export function writeToolOutput(
   return { ...location, id };
 }
 
-function outputColumns(db: DatabaseSync) {
-  return new Set(
+function hasOutputTable(db: DatabaseSync) {
+  return (
     db
-      .prepare("PRAGMA table_info(tool_outputs)")
-      .all()
-      .map(({ name }) => name),
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tool_outputs'")
+      .get() !== undefined
   );
-}
-
-function outputSource(db: DatabaseSync) {
-  const columns = outputColumns(db);
-  if (!columns.size) return;
-  const harness = columns.has("harness") ? "harness" : "'pi' AS harness";
-  const isError = columns.has("is_error") ? "is_error" : "0 AS is_error";
-  return `${harness}, ${isError}`;
 }
 
 export function readToolOutput(
@@ -122,11 +96,10 @@ export function readToolOutput(
   ref: OutputRef,
   offset: number,
 ) {
-  const source = outputSource(db);
-  if (!source) return;
+  if (!hasOutputTable(db)) return;
   const row = db
     .prepare(`
-    SELECT session_id, tool, ${source}, at, length(body) AS total, substr(body, ?, ?) AS text
+    SELECT session_id, tool, is_error, at, length(body) AS total, substr(body, ?, ?) AS text
     FROM tool_outputs WHERE id=? AND at >= ?
   `)
     .get(offset + 1, QUERY.maxContextTextLength, ref.id, expirationCutoff());
@@ -136,7 +109,6 @@ export function readToolOutput(
     outputRef: ref,
     sessionId: row.session_id,
     tool: row.tool,
-    harness: row.harness,
     isError: row.is_error === 1,
     at: row.at,
     text: row.text,
@@ -151,11 +123,10 @@ export function searchToolOutputs(
   text: string,
   limit: number,
 ) {
-  const source = outputSource(db);
-  if (!source) return [];
+  if (!hasOutputTable(db)) return [];
   return db
     .prepare(`
-    SELECT id, session_id, tool, ${source}, at,
+    SELECT id, session_id, tool, is_error, at,
       substr(body, max(1, instr(lower(body), lower(?)) - ?), ?) AS excerpt
     FROM tool_outputs
     WHERE at >= ? AND (instr(lower(body), lower(?)) > 0 OR instr(lower(tool), lower(?)) > 0)
@@ -174,7 +145,6 @@ export function searchToolOutputs(
       outputRef: { ...location, id: String(row.id) },
       sessionId: row.session_id,
       tool: row.tool,
-      harness: row.harness,
       isError: row.is_error === 1,
       at: String(row.at),
       excerpt: row.excerpt,

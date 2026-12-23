@@ -15,18 +15,16 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { MCP } from "../src/constants.ts";
 import { SCOPE_MARKER, registerScope } from "../src/projects.ts";
+import { saveSession, saveToolOutput } from "../src/shared-index.ts";
+import type { OutputRef } from "../src/tool-outputs.ts";
 import { ingestSession } from "./session-fixtures.ts";
-import {
-  saveSession,
-  saveSessionSync,
-  saveToolOutput,
-} from "../src/shared-index.ts";
 
 const at = "2026-12-15T12:00:00.000Z";
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
-test("stdio MCP searches Pi, OMP, and previously indexed sessions in the launch project", {
+test("stdio MCP searches indexed history in the launch project", {
   timeout: 5000,
 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "session-search-stdio-"));
@@ -38,15 +36,9 @@ test("stdio MCP searches Pi, OMP, and previously indexed sessions in the launch 
   mkdirSync(other);
   registerScope(state, { project: "shared", scope: "checkout" }, cwd);
   registerScope(state, { project: "other", scope: "checkout" }, other);
-  for (const [harness, root] of [
-    ["omp", cwd],
-    ["pi", cwd],
-    ["codex", cwd],
-    ["pi", other],
-  ] as const) {
+  for (const root of [cwd, other]) {
     ingestSession(state, {
-      version: 1,
-      harness,
+      version: 2,
       sessionId: "saved",
       cwd: root,
       messages: [
@@ -121,24 +113,28 @@ test("stdio MCP searches Pi, OMP, and previously indexed sessions in the launch 
     [],
   );
   assert.deepEqual(
-    hits.map((hit: { ref: { harness: string } }) => hit.ref.harness).sort(),
-    ["codex", "omp", "pi"],
+    hits.map(({ ref }: { ref: unknown }) => ref),
+    [
+      {
+        project: "shared",
+        scope: "checkout",
+        sessionId: "saved",
+        messageId: "first",
+      },
+    ],
   );
+  const { ref } = hits[0];
   assert.equal(
-    (await call({ mode: "around", ref: { ...hits[0].ref, project: "other" } }))
-      .status,
+    (await call({ mode: "around", ref: { ...ref, project: "other" } })).status,
     "not-found",
   );
-  const legacy = hits.find(
-    ({ ref }: { ref: { harness: string } }) => ref.harness === "codex",
-  );
-  assert.equal((await call({ mode: "around", ref: legacy.ref })).status, "ok");
+  assert.equal((await call({ mode: "around", ref })).status, "ok");
   const exited = once(server, "exit");
   server.stdin.end();
   assert.deepEqual(await exited, [0, null]);
 });
 
-test("shared MCP accepts Pi and OMP and reuses a marker from another path", {
+test("shared MCP stores Pi sessions and tool output and reuses a marker from another path", {
   timeout: 15000,
 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "session-search-shared-"));
@@ -204,10 +200,9 @@ test("shared MCP accepts Pi and OMP and reuses a marker from another path", {
   });
   copyFileSync(join(cwd, SCOPE_MARKER), join(moved, SCOPE_MARKER));
 
-  const projected = {
-    version: 1 as const,
+  const snapshot = {
+    version: 2 as const,
     sessionId: "adapter-session",
-    cwd,
     messages: [
       {
         id: "turn",
@@ -218,27 +213,96 @@ test("shared MCP accepts Pi and OMP and reuses a marker from another path", {
       },
     ],
   };
+  const input = {
+    sessionId: snapshot.sessionId,
+    tool: "bash",
+    text: "shared tool output\npassword=not-for-the-index",
+    isError: true,
+  };
+  const assertRejected = async (name: string, args: object, error: RegExp) => {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": MCP.protocolVersion,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    });
+    const reply = await response.json();
+    const message =
+      reply.error?.message ??
+      (reply.result?.isError && reply.result.content[0]?.text);
+    assert.match(message, error);
+  };
+  await assertRejected(
+    MCP.tools.ingest,
+    {
+      selection,
+      snapshot: {
+        ...snapshot,
+        version: 1,
+        sessionId: "old-writer",
+        harness: "pi",
+      },
+    },
+    /version/,
+  );
+  await assertRejected(
+    MCP.tools.ingest,
+    { selection, snapshot: { ...snapshot, harness: "pi" } },
+    /harness/,
+  );
+  await assertRejected(
+    MCP.tools.saveOutput,
+    { selection, output: { ...input, harness: "pi" } },
+    /harness/,
+  );
+
   const previousUrl = process.env.SESSION_SEARCH_MCP_URL;
   delete process.env.SESSION_SEARCH_MCP_URL;
-  let outputRef: Awaited<ReturnType<typeof saveToolOutput>>;
+  let outputRef: OutputRef;
   try {
-    await saveSession(clientState, selection, { ...projected, harness: "pi" });
-    saveSessionSync(clientState, selection, { ...projected, harness: "omp" });
-    outputRef = await saveToolOutput(clientState, selection, {
-      sessionId: "adapter-session",
-      tool: "bash",
-      text: "shared tool output\npassword=not-for-the-index",
-      harness: "omp",
-      isError: true,
-    });
+    await saveSession(clientState, selection, { ...snapshot, cwd });
+    outputRef = await saveToolOutput(clientState, selection, input);
   } finally {
     if (previousUrl === undefined) delete process.env.SESSION_SEARCH_MCP_URL;
     else process.env.SESSION_SEARCH_MCP_URL = previousUrl;
   }
   const found = await run(["query"], { mode: "search", text: "needle" }, moved);
+  const ref = {
+    project: "shared",
+    scope: "original",
+    sessionId: "adapter-session",
+    messageId: "turn",
+  };
+  assert.deepEqual(found.hits.map((hit: { ref: unknown }) => hit.ref), [ref]);
+  assert.equal(
+    (await run(["query"], { mode: "around", ref }, moved)).status,
+    "ok",
+  );
+  await assertRejected(
+    MCP.tools.query,
+    {
+      project: selection.project,
+      mode: "around",
+      ref: { ...ref, harness: "pi" },
+    },
+    /harness/,
+  );
+  assert.deepEqual(outputRef, {
+    project: "shared",
+    scope: "original",
+    id: outputRef.id,
+  });
   const output = await run(["query"], { mode: "output", outputRef }, moved);
   assert.equal(output.output.text, "shared tool output\npassword=[REDACTED]");
-  assert.equal(output.output.harness, "omp");
+  assert.ok(!Object.hasOwn(output.output, "harness"));
   assert.equal(output.output.isError, true);
   const searchOutput = await run(
     ["query"],
@@ -249,6 +313,7 @@ test("shared MCP accepts Pi and OMP and reuses a marker from another path", {
     searchOutput.outputs.map((hit: { outputRef: unknown }) => hit.outputRef),
     [outputRef],
   );
+  assert.ok(!Object.hasOwn(searchOutput.outputs[0], "harness"));
   const byTool = await run(["query"], { mode: "output", text: "bash" }, moved);
   assert.deepEqual(
     byTool.outputs.map((hit: { outputRef: unknown }) => hit.outputRef),
@@ -269,12 +334,6 @@ test("shared MCP accepts Pi and OMP and reuses a marker from another path", {
     moved,
   );
   assert.equal(rejected.status, "not-found");
-  assert.deepEqual(
-    found.hits
-      .map(({ ref }: { ref: { harness: string } }) => ref.harness)
-      .sort(),
-    ["omp", "pi"],
-  );
   assert.deepEqual(await run(["project", "list"]), [
     { project: "shared", scopes: [{ scope: "original" }] },
   ]);

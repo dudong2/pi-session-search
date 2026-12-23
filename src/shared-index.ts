@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { basename, join } from "node:path";
 import { ENV, MCP, PROJECT, STORAGE, TOOL_OUTPUT } from "./constants.ts";
 import {
@@ -98,10 +97,10 @@ async function callShared(
 }
 
 function indexArgs(selection: Scope, snapshot: SessionSnapshot) {
-  const { version, harness, sessionId, messages } = snapshot;
+  const { version, sessionId, messages } = snapshot;
   return {
     selection: parseScope(selection),
-    snapshot: { version, harness, sessionId, messages },
+    snapshot: { version, sessionId, messages },
   };
 }
 
@@ -129,47 +128,6 @@ export async function saveSession(
   )
     return { ...scope, status, messages };
   throw new Error("invalid shared session-search indexing result");
-}
-
-export function saveSessionSync(
-  state: string,
-  selection: Scope,
-  snapshot: SessionSnapshot,
-) {
-  const url = sharedUrl(state);
-  if (!url) {
-    indexScopeSnapshot(state, snapshot, selection);
-    return;
-  }
-  // OMP can exit as soon as its final hook returns.
-  const result = spawnSync(
-    "curl",
-    [
-      "--disable",
-      "--silent",
-      "--show-error",
-      "--fail",
-      "--max-time",
-      String(MCP.requestTimeoutMs / 1000),
-      "--noproxy",
-      "*",
-      ...Object.entries(headers).flatMap(([key, value]) => [
-        "--header",
-        `${key}: ${value}`,
-      ]),
-      "--data-binary",
-      "@-",
-      url,
-    ],
-    {
-      input: mcpRequest(MCP.tools.ingest, indexArgs(selection, snapshot)),
-      encoding: "utf8",
-      timeout: MCP.requestTimeoutMs + MCP.curlExitGraceMs,
-    },
-  );
-  if (result.status !== 0)
-    throw new Error("could not write to shared session-search MCP via curl");
-  mcpResult(JSON.parse(result.stdout));
 }
 
 export async function saveToolOutput(

@@ -13,7 +13,6 @@ import {
   QUERY,
   SNAPSHOT,
   TOOL_OUTPUT,
-  TRANSCRIPT,
 } from "./constants.ts";
 import { allocateScope, listProjects } from "./projects.ts";
 import { queryDescription, queryFields } from "./query-parameters.ts";
@@ -43,7 +42,6 @@ const projectKey = z.string().max(PROJECT.maxKeyLength);
 const selection = z.strictObject({ project: projectKey, scope: projectKey });
 const snapshot = z.strictObject({
   version: z.literal(SNAPSHOT.version),
-  harness: z.string().max(MAX_IDENTIFIER_LENGTH),
   sessionId: z.string().max(MAX_IDENTIFIER_LENGTH),
   messages: z.array(z.unknown()).max(SNAPSHOT.maxMessages),
 });
@@ -81,7 +79,6 @@ function createServerTools(state: string) {
           sessionId: z.string().max(MAX_IDENTIFIER_LENGTH),
           tool: z.string().max(MAX_IDENTIFIER_LENGTH),
           text: z.string().min(1).max(TOOL_OUTPUT.maxBytes),
-          harness: z.enum(TRANSCRIPT.harnesses).optional(),
           isError: z.boolean().optional(),
         }),
       }),

@@ -1,6 +1,6 @@
 {
   "name": "@dudong2/session-search",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dudong2/session-search.git"
@@ -10,13 +10,12 @@
   },
   "files": [
     "session-search.ts",
-    "omp.ts",
     "dist",
     "src",
     "THIRD_PARTY_NOTICES"
   ],
   "type": "module",
-  "description": "Local, project-isolated session search for Pi and OMP",
+  "description": "Local, project-isolated session search for Pi",
   "bin": {
     "session-search": "./dist/cli.js"
   },

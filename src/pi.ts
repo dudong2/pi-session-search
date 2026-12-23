@@ -25,7 +25,7 @@ async function indexCompletedPiSession(
     const state = stateDirectory();
     const current = resolveScope(manager.getCwd());
     if (!current) return;
-    const snapshot = await readTranscriptSnapshot("pi", file);
+    const snapshot = await readTranscriptSnapshot(file);
     if (!matchesScope(snapshot.cwd, current)) return;
     await saveSession(state, current, snapshot);
     warnings.clear(file);

@@ -52,7 +52,7 @@ export function queryFields<Schema>(
     limit: type.Optional(type.Integer({ minimum: 1, maximum: QUERY.maxHits })),
     ref: type.Optional(
       type.Object(
-        { project: id, scope: id, harness: id, sessionId: id, messageId: id },
+        { project: id, scope: id, sessionId: id, messageId: id },
         {
           additionalProperties: false,
           description: "Message ref returned by search. Use with around.",

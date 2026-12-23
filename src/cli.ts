@@ -8,7 +8,6 @@ import {
   MIB,
   PROJECT,
   SNAPSHOT,
-  TRANSCRIPT,
 } from "./constants.ts";
 import { importLegacy, importRegistered } from "./migration.ts";
 import {
@@ -21,6 +20,7 @@ import {
   stateDirectory,
   suggestedProjectRoot,
 } from "./projects.ts";
+import { migrateScopeDatabases } from "./scope-migration.ts";
 import { parseSnapshot } from "./session-contract.ts";
 import {
   saveSession,
@@ -30,19 +30,16 @@ import {
   setupScope,
 } from "./shared-index.ts";
 import { bulkIngestTranscripts } from "./transcript-bulk.ts";
-import {
-  type TranscriptHarness,
-  readTranscriptSnapshot,
-} from "./transcript-log.ts";
+import { readTranscriptSnapshot } from "./transcript-log.ts";
 
-const help = `${APP_NAME} ingest [--pi SESSION.jsonl | --omp SESSION.jsonl] [--scope PROJECT/SCOPE]
+const help = `${APP_NAME} ingest [--pi SESSION.jsonl] [--scope PROJECT/SCOPE]
   Reads a v${SNAPSHOT.version} snapshot on stdin without a transcript flag. --scope sets the logical destination.
-${APP_NAME} ingest (--pi-dir | --omp-dir) DIRECTORY [--map MAPPINGS.json] [--apply]
+${APP_NAME} ingest --pi-dir DIRECTORY [--map MAPPINGS.json] [--apply]
   Preview by default. --apply requires every selected session to be mapped and readable.
-  OMP directory imports read main sessions, not nested subagents or tool journals.
 ${APP_NAME} mcp                         # Current project's ${MCP.tools.query} over stdio
 ${APP_NAME} mcp --http [PORT]           # Shared server on ${MCP.host} (default: ${MCP.port})
-${APP_NAME} setup [--port PORT] [--dry-run] # Install the shared server and configure installed agents on macOS
+${APP_NAME} setup [--port PORT] [--dry-run] # Install the shared server and configure Pi on macOS
+${APP_NAME} migrate [--apply]          # Preview the scope DB upgrade; stop writers and back up before --apply
 ${APP_NAME} query [--project KEY]...   # query JSON on stdin; add projects explicitly
 ${APP_NAME} project list
 ${APP_NAME} project add PROJECT [--path PATH]  # allocate a scope for a new folder
@@ -71,11 +68,7 @@ function usage(): never {
   throw new Error("invalid usage (see --help)");
 }
 
-async function ingestDirectory(
-  harness: TranscriptHarness,
-  state: string,
-  args: string[],
-) {
+async function ingestDirectory(state: string, args: string[]) {
   const [root, ...flags] = args;
   if (!root || root.startsWith("--")) return usage();
   let map: string | undefined;
@@ -88,30 +81,22 @@ async function ingestDirectory(
       map = value;
     } else return usage();
   }
-  const report = await bulkIngestTranscripts(
-    harness,
-    state,
-    resolve(root),
-    map,
-    apply,
-  );
+  const report = await bulkIngestTranscripts(state, resolve(root), map, apply);
   if (report.status === "blocked" || report.status === "incomplete")
     process.exitCode = 1;
   return report;
 }
 
 async function ingest(state: string, args: string[]) {
-  const bulk = TRANSCRIPT.harnesses.find((h) => args[0] === `--${h}-dir`);
-  if (bulk) return ingestDirectory(bulk, state, args.slice(1));
-  let file: { path: string; harness: TranscriptHarness } | undefined;
+  if (args[0] === "--pi-dir") return ingestDirectory(state, args.slice(1));
+  let file: string | undefined;
   let target: Scope | undefined;
   for (let i = 0; i < args.length; i += 2) {
     const value = args[i + 1];
     if (!value || value.startsWith("--")) return usage();
     const flag = args[i];
-    const harness = TRANSCRIPT.harnesses.find((h) => flag === `--${h}`);
-    if (harness && file === undefined) {
-      file = { path: value, harness };
+    if (flag === "--pi" && file === undefined) {
+      file = value;
     } else if (flag === "--scope" && target === undefined) {
       const [project, scope, ...rest] = value.split("/");
       if (rest.length) return usage();
@@ -119,7 +104,7 @@ async function ingest(state: string, args: string[]) {
     } else return usage();
   }
   const snapshot = file
-    ? await readTranscriptSnapshot(file.harness, file.path)
+    ? await readTranscriptSnapshot(file)
     : parseSnapshot(await readInput());
   const scope = target ?? resolveScope(snapshot.cwd);
   return scope
@@ -142,6 +127,11 @@ async function run(args: string[]) {
     if (port < 1 || port > MCP.maxPort || !process.argv[1]) return usage();
     const { setup } = await import("./setup.ts");
     return setup(state, process.argv[1], port, dryRun);
+  }
+  if (command === "migrate") {
+    if (args.length !== 1 && !(args.length === 2 && action === "--apply"))
+      return usage();
+    return migrateScopeDatabases(state, action === "--apply");
   }
   if (command === "ingest") return ingest(state, args.slice(1));
   if (command === "mcp" && args.length === 1) {

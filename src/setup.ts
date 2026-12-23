@@ -6,7 +6,6 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  symlinkSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -16,7 +15,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { APP_NAME, ENV, INSTALL, MCP, STORAGE } from "./constants.ts";
-import { missing } from "./projects.ts";
+import { migrateScopeDatabases } from "./scope-migration.ts";
 import { object } from "./session-contract.ts";
 
 function currentText(file: string): string | undefined {
@@ -109,29 +108,6 @@ function configurePi(settings: string, packagePath: string) {
     return !isSessionSearchPackage(source, settings);
   });
   return { ...data, packages: [...packages, packagePath] };
-}
-
-function configureOmp(extension: string, target: string) {
-  const existing = lstatSync(extension, { throwIfNoEntry: false });
-  if (existing && !existing.isSymbolicLink())
-    throw new Error(`cannot replace the existing extension file ${extension}`);
-  if (existing) {
-    try {
-      if (realpathSync(extension) === target) return;
-    } catch (error) {
-      if (!missing(error)) throw error;
-    }
-  }
-  const dir = dirname(extension);
-  mkdirSync(dir, { recursive: true });
-  const temp = mkdtempSync(join(dir, ".session-search-setup-"));
-  try {
-    const pending = join(temp, "extension.ts");
-    symlinkSync(target, pending);
-    renameSync(pending, extension);
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
 }
 
 function xml(value: string) {
@@ -262,33 +238,24 @@ export async function setup(
   const endpoint = join(state, STORAGE.endpointSettings);
   const url = `http://${MCP.host}:${port}${MCP.path}`;
   const pi = installed("pi");
-  const omp = installed("omp");
   const piHome = process.env[INSTALL.piAgentEnv] || join(home, ".pi", "agent");
-  const ompHome =
-    (!pi && process.env[INSTALL.piAgentEnv]) || join(home, ".omp", "agent");
   const piConfig = join(piHome, "settings.json");
-  const ompExtension = join(ompHome, "extensions", INSTALL.extensionFile);
   const plan = {
     url,
     launchAgent: file,
     endpoint,
     agents: {
       pi: pi ? piConfig : null,
-      omp: omp ? ompExtension : null,
     },
   };
   if (dryRun) return plan;
+  if (migrateScopeDatabases(state, false).pending.length)
+    throw new Error(
+      `scope databases require migration; run ${APP_NAME} migrate --apply`,
+    );
 
   const piBefore = pi ? currentText(piConfig) : undefined;
   const piSettings = pi ? configurePi(piConfig, packagePath) : null;
-  if (
-    omp &&
-    lstatSync(ompExtension, { throwIfNoEntry: false })?.isSymbolicLink() ===
-      false
-  )
-    throw new Error(
-      `cannot replace the existing extension file ${ompExtension}`,
-    );
   mkdirSync(state, { recursive: true, mode: STORAGE.directoryMode });
   await installServer(file, launchAgent(cli, state, port), url, port);
   writeConfig(endpoint, { url });
@@ -297,6 +264,5 @@ export async function setup(
       throw new Error(`Pi settings changed during setup: ${piConfig}`);
     writeConfig(piConfig, piSettings);
   }
-  if (omp) configureOmp(ompExtension, join(packagePath, "omp.ts"));
   return plan;
 }

@@ -16,7 +16,6 @@ export type SessionMessage = {
 };
 export type IndexSnapshot = {
   version: typeof SNAPSHOT.version;
-  harness: string;
   sessionId: string;
   messages: SessionMessage[];
 };
@@ -61,13 +60,13 @@ export function timestamp(value: unknown): string {
 export function parseSnapshot(input: unknown): SessionSnapshot {
   const data = object(input);
   if (typeof data.cwd !== "string" || data.cwd.length > MAX_CWD_LENGTH)
-    throw new Error("invalid v1 session envelope");
+    throw new Error(`invalid v${SNAPSHOT.version} session envelope`);
   return { ...parseIndexSnapshot(data), cwd: data.cwd };
 }
 
 export function parseIndexSnapshot(data: RecordValue): IndexSnapshot {
   if (data.version !== SNAPSHOT.version || !Array.isArray(data.messages))
-    throw new Error("invalid v1 session envelope");
+    throw new Error(`invalid v${SNAPSHOT.version} session envelope`);
   checkSnapshotMessageCount(data.messages.length);
   const seen = new Set<string>();
   let size = 0;
@@ -89,7 +88,6 @@ export function parseIndexSnapshot(data: RecordValue): IndexSnapshot {
   });
   return {
     version: SNAPSHOT.version,
-    harness: identifier(data.harness),
     sessionId: identifier(data.sessionId),
     messages,
   };

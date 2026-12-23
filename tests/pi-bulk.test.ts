@@ -12,20 +12,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import {
-  projectOmpSession,
-  readTranscriptSnapshot,
-} from "../src/transcript-log.ts";
 import { registerScope } from "../src/projects.ts";
-import { querySessions } from "./session-fixtures.ts";
 import { bulkIngestTranscripts } from "../src/transcript-bulk.ts";
-
-const bulkIngestOmp = (
-  state: string,
-  root: string,
-  map: string | undefined,
-  apply: boolean,
-) => bulkIngestTranscripts("omp", state, root, map, apply);
+import { readTranscriptSnapshot } from "../src/transcript-log.ts";
+import { querySessions } from "./session-fixtures.ts";
 
 const at = "2026-12-10T12:00:00.000Z";
 
@@ -54,17 +44,37 @@ function log(path: string, cwd: string, id: string, text: string) {
   return original;
 }
 
-for (const harness of ["omp", "pi"] as const) {
-  test(`CLI refuses a partial ${harness} import, then uses the folder map and supports reruns`, (t) => {
-    verifyMappedImport(t, harness);
-  });
+function ingest(state: string, cwd: string, ...args: string[]) {
+  return spawnSync(
+    process.execPath,
+    [new URL("../dist/cli.js", import.meta.url).pathname, "ingest", ...args],
+    {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, SESSION_SEARCH_STATE_DIR: state },
+    },
+  );
 }
 
-function verifyMappedImport(t: TestContext, harness: "omp" | "pi") {
+test("CLI rejects removed OMP ingest flags without writing an index", (t) => {
+  const { state, sessions, current } = fixture(t);
+  registerScope(state, { project: "product", scope: "app" }, current);
+  const file = join(sessions, "valid.jsonl");
+  log(file, current, "valid", "기록");
+  for (const args of [["--omp", file], ["--omp-dir", sessions, "--apply"]]) {
+    const run = ingest(state, current, ...args);
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /invalid usage/);
+    assert.equal(run.stdout, "");
+    assert.equal(existsSync(join(state, "projects")), false);
+  }
+});
+
+test("CLI refuses a partial Pi import, then uses the folder map and supports reruns", (t) => {
   const { state, sessions, dir, current } = fixture(t);
   registerScope(state, { project: "product", scope: "app" }, current);
-  const logs = join(sessions, "nested");
-  mkdirSync(logs);
+  const logs = join(sessions, "nested", "deeper");
+  mkdirSync(logs, { recursive: true });
   const a = join(logs, "a.jsonl");
   const b = join(logs, "b.jsonl");
   const older = "/retired/path/worktree";
@@ -77,20 +87,7 @@ function verifyMappedImport(t: TestContext, harness: "omp" | "pi") {
     JSON.stringify({ recordType: "message", childIndex: 0, version: 1 }),
   );
   const cli = (...args: string[]) => {
-    const run = spawnSync(
-      process.execPath,
-      [
-        new URL("../dist/cli.js", import.meta.url).pathname,
-        "ingest",
-        `--${harness}-dir`,
-        sessions,
-        ...args,
-      ],
-      {
-        encoding: "utf8",
-        env: { ...process.env, SESSION_SEARCH_STATE_DIR: state },
-      },
-    );
+    const run = ingest(state, current, "--pi-dir", sessions, ...args);
     assert.ok(run.stdout, run.stderr);
     return { exit: run.status, out: JSON.parse(run.stdout) };
   };
@@ -131,17 +128,24 @@ function verifyMappedImport(t: TestContext, harness: "omp" | "pi") {
   const hits = querySessions(state, current, q);
   assert.ok("hits" in hits && hits.hits);
   assert.deepEqual(
-    hits.hits.map((hit) => hit.ref.scope),
-    ["app", "old-app"],
+    hits.hits.map((hit) => hit.ref),
+    [
+      { project: "product", scope: "app", sessionId: "new", messageId: "user" },
+      {
+        project: "product",
+        scope: "old-app",
+        sessionId: "old",
+        messageId: "user",
+      },
+    ],
   );
-  assert.ok(hits.hits.every(({ ref }) => ref.harness === harness));
   const expanded = querySessions(state, current, q, ["other"]);
   assert.ok("hits" in expanded && expanded.hits);
   assert.equal(expanded.hits.length, 3);
   const again = cli("--apply", "--map", map);
   assert.equal(again.exit, 0);
   assert.equal(again.out.unchanged, 3);
-}
+});
 
 test("invalid entries block all writes and a repeated ID is reported rather than overwritten", async (t) => {
   const { state, sessions, current } = fixture(t);
@@ -151,7 +155,7 @@ test("invalid entries block all writes and a repeated ID is reported rather than
   log(a, current, "good", "기록 정상");
   log(b, current, "bad", "기록 전까지는 정상");
   appendFileSync(b, '{"type":"message"');
-  const invalid = await bulkIngestOmp(state, sessions, undefined, true);
+  const invalid = await bulkIngestTranscripts(state, sessions, undefined, true);
   assert.equal(invalid.status, "blocked");
   assert.deepEqual(
     invalid.issues.map(({ reason }) => reason),
@@ -159,7 +163,7 @@ test("invalid entries block all writes and a repeated ID is reported rather than
   );
   assert.equal(existsSync(join(state, "projects")), false);
   log(b, current, "good", "기록 다른 원본");
-  const duplicate = await bulkIngestOmp(state, sessions, undefined, true);
+  const duplicate = await bulkIngestTranscripts(state, sessions, undefined, true);
   assert.equal(duplicate.status, "blocked");
   assert.deepEqual(
     duplicate.issues.map(({ reason }) => reason),
@@ -174,11 +178,11 @@ test("bulk re-import does not replace or erase already indexed turns", async (t)
   const file = join(sessions, "old.jsonl");
   log(file, current, "existing", "기록 보존");
   assert.equal(
-    (await bulkIngestOmp(state, sessions, undefined, true)).indexed,
+    (await bulkIngestTranscripts(state, sessions, undefined, true)).indexed,
     1,
   );
   log(file, current, "existing", "기록 덮어쓰기");
-  const result = await bulkIngestOmp(state, sessions, undefined, true);
+  const result = await bulkIngestTranscripts(state, sessions, undefined, true);
   assert.equal(result.status, "incomplete");
   assert.deepEqual(
     result.issues.map(({ reason }) => reason),
@@ -195,7 +199,7 @@ test("bulk re-import does not replace or erase already indexed turns", async (t)
   );
 });
 
-test("indexes both branches of an OMP log over 32 MiB without indexing tool output", async (t) => {
+test("indexes both branches of a Pi log over 32 MiB without indexing tool output", async (t) => {
   const { sessions, current, state } = fixture(t);
   registerScope(state, { project: "product", scope: "app" }, current);
   const file = join(sessions, "large.jsonl");
@@ -231,7 +235,7 @@ test("indexes both branches of an OMP log over 32 MiB without indexing tool outp
       .map((entry) => JSON.stringify(entry))
       .join("\n"),
   );
-  const snapshot = await readTranscriptSnapshot("omp", file);
+  const snapshot = await readTranscriptSnapshot(file);
   assert.deepEqual(
     snapshot.messages.map(({ id, parentId, text }) => ({ id, parentId, text })),
     [
@@ -240,19 +244,7 @@ test("indexes both branches of an OMP log over 32 MiB without indexing tool outp
       { id: "alternate", parentId: "user", text: "분기의 공개 답변" },
     ],
   );
-  const run = spawnSync(
-    process.execPath,
-    [
-      new URL("../dist/cli.js", import.meta.url).pathname,
-      "ingest",
-      "--omp",
-      file,
-    ],
-    {
-      encoding: "utf8",
-      env: { ...process.env, SESSION_SEARCH_STATE_DIR: state },
-    },
-  );
+  const run = ingest(state, current, "--pi", file);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(JSON.parse(run.stdout).messages, 3);
   const query = querySessions(state, current, { mode: "search", text: "공개" });
@@ -260,22 +252,27 @@ test("indexes both branches of an OMP log over 32 MiB without indexing tool outp
   assert.equal(query.hits.length, 3);
 });
 
-test("applies the 32 MiB memory limit to searchable text, not raw session logs", () => {
-  const header = { type: "session", version: 3, cwd: "/checkout", id: "long" };
-  const text = "한".repeat(500_000);
-  const entries = Array.from({ length: 23 }, (_, i) => ({
-    id: `message${i}`,
-    parentId: i === 0 ? null : `message${i - 1}`,
-    type: "message",
-    timestamp: at,
-    message: { role: "user", content: text },
-  }));
-  assert.equal(
-    projectOmpSession(header, entries.slice(0, -1)).messages.length,
-    22,
-  );
-  assert.throws(
-    () => projectOmpSession(header, entries),
+test("applies the 32 MiB memory limit to searchable text, not raw session logs", async (t) => {
+  const { sessions, current } = fixture(t);
+  const file = join(sessions, "long.jsonl");
+  const header = { type: "session", version: 3, cwd: current, id: "long" };
+  writeFileSync(file, `${JSON.stringify(header)}\n`);
+  const message = { role: "user", content: "한".repeat(500_000) };
+  const appendTurn = (i: number) => {
+    const entry = {
+      id: `message${i}`,
+      parentId: i === 0 ? null : `message${i - 1}`,
+      type: "message",
+      timestamp: at,
+      message,
+    };
+    appendFileSync(file, `${JSON.stringify(entry)}\n`);
+  };
+  for (let i = 0; i < 22; i++) appendTurn(i);
+  assert.equal((await readTranscriptSnapshot(file)).messages.length, 22);
+  appendTurn(22);
+  await assert.rejects(
+    readTranscriptSnapshot(file),
     /searchable session text exceeds 32 MiB/,
   );
 });

@@ -20,10 +20,7 @@ import {
   importLegacy,
   importRegistered,
 } from "../src/migration.ts";
-import {
-  projectOmpSession,
-  readTranscriptSnapshot,
-} from "../src/transcript-log.ts";
+import { readTranscriptSnapshot } from "../src/transcript-log.ts";
 import {
   SCOPE_MARKER,
   listProjects,
@@ -49,17 +46,20 @@ function fixture(t: { after: (run: () => void) => void }) {
   return { root, a, b, state: join(root, "state") };
 }
 
-function snapshot(cwd: string, text: string, harness = "pi"): SessionSnapshot {
+function snapshot(
+  cwd: string,
+  text: string,
+  sessionId = "example-run",
+): SessionSnapshot {
   return {
-    version: 1,
-    harness,
-    sessionId: "example-run",
+    version: 2,
+    sessionId,
     cwd,
     messages: [{ id: "u1", parentId: null, role: "user", at, text }],
   };
 }
 
-function ompLog(cwd: string) {
+function piLog(cwd: string) {
   const header = { type: "session", version: 3, cwd, id: "example-run" };
   const e = (
     id: string,
@@ -282,16 +282,15 @@ test("indexes the end of a message longer than 512 KiB", (t) => {
   assert.equal(result.status === "ok" && result.hits?.[0]?.ref.messageId, "u1");
 });
 
-test("OMP projection stores public text only and preserves correct ancestry", async (t) => {
+test("Pi projection stores public text only and preserves correct ancestry", async (t) => {
   const { root, a, state } = fixture(t);
-  const [header, entries] = ompLog(a);
+  const [header, entries] = piLog(a);
   const file = join(root, "session.jsonl");
   writeFileSync(
     file,
     `${[header, ...entries].map((v) => JSON.stringify(v)).join("\n")}\n`,
   );
-  const projected = await readTranscriptSnapshot("omp", file);
-  assert.deepEqual(projected, projectOmpSession(header, entries));
+  const projected = await readTranscriptSnapshot(file);
   assert.deepEqual(
     projected.messages.map(({ id, parentId }) => [id, parentId]),
     [
@@ -315,7 +314,6 @@ test("OMP projection stores public text only and preserves correct ancestry", as
       ref: {
         project,
         scope,
-        harness: "omp",
         sessionId: "example-run",
         messageId,
       },
@@ -355,7 +353,7 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   ingestSession(state, first);
   ingestSession(
     state,
-    snapshot(a, "구버전 rev.1의 세션은 데이터베이스에 있습니다.", "omp"),
+    snapshot(a, "구버전 rev.1의 세션은 데이터베이스에 있습니다.", "older-run"),
   );
   ingestSession(state, snapshot(b, "세션을 별도 프로젝트에 저장했습니다."));
   const find = (text: string) => {
@@ -368,7 +366,20 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   assert.equal(find("npm").length, 1);
   const match = find("rev.2").at(0);
   assert.ok(match);
-  assert.equal(match.ref.harness, "pi");
+  assert.deepEqual(match.ref, {
+    project: "one",
+    scope: "a",
+    sessionId: first.sessionId,
+    messageId: "u1",
+  });
+  assert.throws(
+    () =>
+      querySessions(state, a, {
+        mode: "around",
+        ref: { ...match.ref, harness: "pi" },
+      }),
+    /invalid reference/,
+  );
   assert.match(match.excerpt, /REDACTED/);
   assert.doesNotMatch(match.excerpt, /synthetic_secret_for_test/);
   assert.equal(
@@ -390,6 +401,13 @@ test("Hangul BM25, exact identifier priority, redaction, snapshot refresh and cr
   assert.equal(find("수정").length, 1);
   ingestSession(state, { ...first, messages: [] });
   assert.equal(find("수정").length, 0);
+  const [legacy] = find("rev.1");
+  assert.ok(legacy);
+  assert.equal(legacy.ref.sessionId, "older-run");
+  assert.equal(
+    querySessions(state, a, { mode: "around", ref: legacy.ref }).status,
+    "ok",
+  );
 });
 
 test("identical session IDs are isolated per scope, with project-wide and explicit cross-project search", (t) => {
@@ -591,7 +609,7 @@ test("a conflicting marker rolls back the whole legacy apply", (t) => {
   }
 });
 
-test("CLI searches Pi, OMP, and generic snapshots across roots of one project", (t) => {
+test("CLI searches Pi logs and generic snapshots across roots of one project", (t) => {
   const { root, a, b, state } = fixture(t);
   const run = (args: string[], input?: unknown) => {
     const result = spawnSync(
@@ -609,31 +627,30 @@ test("CLI searches Pi, OMP, and generic snapshots across roots of one project", 
   };
   assert.equal(run(["project", "add", "test-project"]).scope, "a");
   assert.equal(run(["project", "add", "test-project", "--path", b]).scope, "b");
-  const [header, entries] = ompLog("/old-machine/deleted-checkout");
+  const [header, entries] = piLog("/old-machine/deleted-checkout");
   const file = join(root, "history.jsonl");
   writeFileSync(
     file,
     [header, ...entries].map((e) => JSON.stringify(e)).join("\n"),
   );
-  run(["ingest", "--omp", file, "--scope", "test-project/a"]);
   run(["ingest", "--pi", file, "--scope", "test-project/a"]);
   run(
     ["ingest"],
-    snapshot(b, "설치 기록은 다른 하네스에도 있습니다.", "standalone"),
+    snapshot(b, "설치 기록은 다른 폴더에도 있습니다.", "standalone"),
   );
   const other = join(root, "elsewhere");
   mkdirSync(other);
   run(["project", "add", "other-project", "src", other]);
   run(["ingest"], snapshot(other, "설치 다른 프로젝트", "external"));
   const q = { mode: "search", text: "설치" };
-  const harnesses = (result: { hits: { ref: { harness: string } }[] }) =>
-    new Set(result.hits.map(({ ref }) => ref.harness));
+  const sessions = (result: { hits: { ref: { sessionId: string } }[] }) =>
+    new Set(result.hits.map(({ ref }) => ref.sessionId));
   assert.deepEqual(
-    harnesses(run(["query"], q)),
-    new Set(["pi", "omp", "standalone"]),
+    sessions(run(["query"], q)),
+    new Set(["example-run", "standalone"]),
   );
   assert.deepEqual(
-    harnesses(run(["query", "--project", "other-project"], q)),
-    new Set(["pi", "omp", "standalone", "external"]),
+    sessions(run(["query", "--project", "other-project"], q)),
+    new Set(["example-run", "standalone", "external"]),
   );
 });

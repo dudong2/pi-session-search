@@ -12,6 +12,7 @@ import {
   transaction,
 } from "./projects.ts";
 import { redact } from "./redaction.ts";
+import { ensureScopeSchema } from "./scope-schema.ts";
 import { identifier, object } from "./session-contract.ts";
 import type {
   Role,
@@ -26,35 +27,19 @@ import {
   writeToolOutput,
 } from "./tool-outputs.ts";
 
-const schema = `
-  CREATE TABLE IF NOT EXISTS sessions (
-    harness TEXT NOT NULL, session_id TEXT NOT NULL, digest TEXT NOT NULL,
-    PRIMARY KEY (harness, session_id)
-  );
-  CREATE TABLE IF NOT EXISTS messages (
-    rowid INTEGER PRIMARY KEY,
-    harness TEXT NOT NULL, session_id TEXT NOT NULL, message_id TEXT NOT NULL,
-    parent_id TEXT, role TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL, normalized TEXT NOT NULL,
-    UNIQUE (harness, session_id, message_id),
-    FOREIGN KEY (harness, session_id) REFERENCES sessions(harness, session_id)
-  );
-  CREATE INDEX IF NOT EXISTS message_parent ON messages(harness, session_id, parent_id);
-  CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(tokens, tokenize='unicode61');
-`;
-
 function forScope(state: string, scope: Scope, write: boolean) {
   const root = scopeIndexDirectory(state, scope, write);
   if (!root) return null;
   const db = openDatabase(join(root, STORAGE.sessionsDatabase), write);
-  if (db && write) {
-    try {
-      db.exec(schema);
-    } catch (error) {
-      db.close();
-      throw error;
-    }
+  if (!db) return null;
+  try {
+    if (ensureScopeSchema(db, write)) return db;
+  } catch (error) {
+    db.close();
+    throw error;
   }
-  return db;
+  db.close();
+  return null;
 }
 
 export function indexToolOutput(
@@ -105,7 +90,7 @@ export function indexScopeSnapshot(
     if (!existing) return { status: "empty" as const, ...location };
     existing.close();
   }
-  const { harness, sessionId } = snapshot;
+  const { sessionId } = snapshot;
   const messages = snapshot.messages.map((m) => ({
     ...m,
     text: redact(m.text),
@@ -118,8 +103,8 @@ export function indexScopeSnapshot(
   try {
     return transaction(db, () => {
       const previous = db
-        .prepare("SELECT digest FROM sessions WHERE harness=? AND session_id=?")
-        .get(harness, sessionId);
+        .prepare("SELECT digest FROM sessions WHERE session_id=?")
+        .get(sessionId);
       if (previous?.digest === digest)
         return {
           status: "unchanged" as const,
@@ -128,10 +113,8 @@ export function indexScopeSnapshot(
         };
       const existing = new Map(
         db
-          .prepare(
-            "SELECT rowid,* FROM messages WHERE harness=? AND session_id=?",
-          )
-          .all(harness, sessionId)
+          .prepare("SELECT * FROM messages WHERE session_id=?")
+          .all(sessionId)
           .map((r) => [String(r.message_id), r]),
       );
       if (options.preserveExisting && existing.size) {
@@ -143,13 +126,13 @@ export function indexScopeSnapshot(
         }
       }
       db.prepare(
-        "INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET digest=excluded.digest",
-      ).run(harness, sessionId, digest);
+        "INSERT INTO sessions (session_id, digest) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET digest=excluded.digest",
+      ).run(sessionId, digest);
       const removeIndex = db.prepare("DELETE FROM search_fts WHERE rowid=?");
       const removeMessage = db.prepare("DELETE FROM messages WHERE rowid=?");
       const insert = db.prepare(`
-        INSERT INTO messages(harness,session_id,message_id,parent_id,role,at,body,normalized)
-        VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(harness,session_id,message_id) DO UPDATE SET
+        INSERT INTO messages(session_id,message_id,parent_id,role,at,body,normalized)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id,message_id) DO UPDATE SET
           parent_id=excluded.parent_id,role=excluded.role,at=excluded.at,
           body=excluded.body,normalized=excluded.normalized
         RETURNING rowid
@@ -163,7 +146,6 @@ export function indexScopeSnapshot(
         if (current && matchesMessage(current, m)) continue;
         if (current) removeIndex.run(current.rowid ?? null);
         const row = insert.get(
-          harness,
           sessionId,
           m.id,
           m.parentId,
@@ -204,12 +186,10 @@ function matchesMessage(
 }
 
 type Ref = Scope & {
-  harness: string;
   sessionId: string;
   messageId: string;
 };
 type Row = {
-  harness: string;
   session_id: string;
   message_id: string;
   parent_id: string | null;
@@ -219,9 +199,8 @@ type Row = {
 };
 
 function readRow(r: Record<string, SQLInputValue>): Row {
-  const { harness, session_id, message_id, parent_id, role, at, body } = r;
+  const { session_id, message_id, parent_id, role, at, body } = r;
   if (
-    typeof harness !== "string" ||
     typeof session_id !== "string" ||
     typeof message_id !== "string" ||
     (parent_id !== null && typeof parent_id !== "string") ||
@@ -230,7 +209,7 @@ function readRow(r: Record<string, SQLInputValue>): Row {
     typeof body !== "string"
   )
     throw new Error("invalid session DB row");
-  return { harness, session_id, message_id, parent_id, role, at, body };
+  return { session_id, message_id, parent_id, role, at, body };
 }
 type Search = { mode: "search"; text: string; limit: number };
 type Around = { mode: "around"; ref: Ref; before: number; after: number };
@@ -283,7 +262,7 @@ function parseQuery(input: unknown): Query {
     const ref = object(q.ref);
     if (
       !Object.keys(ref).every((key) =>
-        ["project", "scope", "harness", "sessionId", "messageId"].includes(key),
+        ["project", "scope", "sessionId", "messageId"].includes(key),
       )
     )
       throw new Error("invalid reference");
@@ -291,7 +270,6 @@ function parseQuery(input: unknown): Query {
       mode: "around",
       ref: {
         ...parseScope(ref),
-        harness: identifier(ref.harness),
         sessionId: identifier(ref.sessionId),
         messageId: identifier(ref.messageId),
       },
@@ -323,7 +301,6 @@ function reference(location: Scope, r: Row): Ref {
   return {
     project: location.project,
     scope: location.scope,
-    harness: r.harness,
     sessionId: r.session_id,
     messageId: r.message_id,
   };
@@ -362,15 +339,15 @@ function search(db: DatabaseSync, location: Scope, q: Search) {
 }
 
 function around(db: DatabaseSync, q: Around) {
-  const { harness, sessionId, messageId } = q.ref;
+  const { sessionId, messageId } = q.ref;
   const get = db.prepare(
-    "SELECT * FROM messages WHERE harness=? AND session_id=? AND message_id=?",
+    "SELECT * FROM messages WHERE session_id=? AND message_id=?",
   );
   const children = db.prepare(
-    "SELECT * FROM messages WHERE harness=? AND session_id=? AND parent_id=? ORDER BY at,message_id LIMIT 2",
+    "SELECT * FROM messages WHERE session_id=? AND parent_id=? ORDER BY at,message_id LIMIT 2",
   );
   const row = (id: string) => {
-    const entry = get.get(harness, sessionId, id);
+    const entry = get.get(sessionId, id);
     return entry ? readRow(entry) : undefined;
   };
   const focus = row(messageId);
@@ -386,9 +363,7 @@ function around(db: DatabaseSync, q: Around) {
   let current = focus;
   let hasFork = false;
   for (let i = 0; i < q.after; i++) {
-    const next = children
-      .all(harness, sessionId, current.message_id)
-      .map(readRow);
+    const next = children.all(sessionId, current.message_id).map(readRow);
     if (next.length > 1) hasFork = true;
     if (next.length !== 1 || !next[0]) break;
     current = next[0];

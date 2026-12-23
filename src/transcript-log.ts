@@ -12,7 +12,6 @@ import {
 
 const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
-export type TranscriptHarness = (typeof TRANSCRIPT.harnesses)[number];
 export type TranscriptHeader = { sessionId: string; cwd: string };
 
 function sessionHeader(value: unknown): TranscriptHeader | null {
@@ -40,7 +39,7 @@ function visibleText(content: unknown): string {
     .join("\n");
 }
 
-function sessionProjection(harness: TranscriptHarness, head: TranscriptHeader) {
+function sessionProjection(head: TranscriptHeader) {
   const visible = new Map<string, string | null>();
   const messages: unknown[] = [];
   let entryCount = 0;
@@ -59,13 +58,7 @@ function sessionProjection(harness: TranscriptHarness, head: TranscriptHeader) {
       let retained = false;
       if (e.type === "message") {
         const m = object(e.message);
-        // OMP can use the user role for tool feedback or generated input as well.
-        const visibleUser =
-          m.role === "user" &&
-          (harness === "pi" ||
-            m.attribution === undefined ||
-            m.attribution === "user");
-        if (visibleUser || m.role === "assistant") {
+        if (m.role === "user" || m.role === "assistant") {
           const text = visibleText(m.content);
           if (text.trim()) {
             bytes += Buffer.byteLength(text);
@@ -87,23 +80,11 @@ function sessionProjection(harness: TranscriptHarness, head: TranscriptHeader) {
     finish() {
       return parseSnapshot({
         version: SNAPSHOT.version,
-        harness,
         ...head,
         messages,
       });
     },
   };
-}
-
-export function projectOmpSession(
-  value: unknown,
-  entries: readonly unknown[],
-): SessionSnapshot {
-  const head = sessionHeader(value);
-  if (!head) throw new Error("unsupported session format");
-  const project = sessionProjection("omp", head);
-  for (const entry of entries) project.add(entry);
-  return project.finish();
 }
 
 async function* lines(fd: FileHandle, size: number) {
@@ -150,43 +131,22 @@ async function* lines(fd: FileHandle, size: number) {
   }
 }
 
-async function readHeader(
-  records: AsyncGenerator<string>,
-  harness: TranscriptHarness,
-) {
-  let row = await records.next();
+async function readHeader(records: AsyncGenerator<string>) {
+  const row = await records.next();
   if (row.done) throw new Error("missing session header");
-  let value = object(JSON.parse(row.value));
-  // OMP stores the title in a mutable pre-header slot, not a conversation entry.
-  if (harness === "omp" && value.type === "title") {
-    if (value.v !== 1 || typeof value.pad !== "string")
-      throw new Error("invalid OMP title slot");
-    row = await records.next();
-    if (row.done || Buffer.byteLength(row.value) > TRANSCRIPT.maxHeaderBytes)
-      throw new Error("missing or oversized OMP session header");
-    value = object(JSON.parse(row.value));
-    if (value.type !== "session") throw new Error("invalid OMP session header");
-  }
-  return sessionHeader(value);
+  return sessionHeader(JSON.parse(row.value));
 }
 
 export async function readTranscriptHeader(
-  harness: TranscriptHarness,
   file: string,
 ): Promise<TranscriptHeader | null> {
   const fd = await open(file, flags);
   try {
     const stat = await fd.stat();
     if (!stat.isFile()) throw new Error("invalid session log");
-    const records = lines(
-      fd,
-      Math.min(
-        stat.size,
-        (harness === "omp" ? 2 : 1) * (TRANSCRIPT.maxHeaderBytes + 1),
-      ),
-    );
+    const records = lines(fd, Math.min(stat.size, TRANSCRIPT.maxHeaderBytes + 1));
     try {
-      return await readHeader(records, harness);
+      return await readHeader(records);
     } finally {
       await records.return(undefined);
     }
@@ -196,7 +156,6 @@ export async function readTranscriptHeader(
 }
 
 export async function readTranscriptSnapshot(
-  harness: TranscriptHarness,
   file: string,
 ): Promise<SessionSnapshot> {
   const fd = await open(file, flags);
@@ -209,9 +168,9 @@ export async function readTranscriptSnapshot(
       );
     // Raw tool results can make a log much larger than its searchable text.
     const records = lines(fd, Number(input.size));
-    const head = await readHeader(records, harness);
+    const head = await readHeader(records);
     if (!head) throw new Error("unsupported session format");
-    const project = sessionProjection(harness, head);
+    const project = sessionProjection(head);
     for await (const line of records) project.add(JSON.parse(line));
     const after = await fd.stat({ bigint: true });
     if (
